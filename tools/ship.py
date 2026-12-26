@@ -13,56 +13,42 @@
 其中大部分只能靠点后台，而且每一步都在不同的页面、用不同的术语。
 做过一遍之后全忘光，下次换项目再来一遍。
 
-这个脚本把整条链路固化下来，一条命令跑完。
+这个脚本把整条链路固化下来，一条命令跑完。同时原生支持 XcodeGen `project.yml`
+与现成 `.xcodeproj`（原生 Xcode / Capacitor / Flutter / React Native），支持多 Target
+扩展自动签名与 CMS 描述文件权限本地核验，并内置跨平台纯 Python `.ipa` 直传。
 
-## 十个子命令
+## 十二个子命令
 
-    ship.py new        从 template 建一个新项目（复制 + 改名一次做完）
-    ship.py rename     一次改完工程名与 Bundle ID（11 处，手工改必漏）
-    ship.py doctor     全面体检，只读，不改变任何东西
-    ship.py setup      首次配置：证书 + p12 + Bundle ID + 描述文件 + secrets.txt
-    ship.py secrets    把 secrets.txt 里的值写进 GitHub 仓库
-    ship.py release    发版：build 号 +1 → 推送 → 触发构建 → 等 VALID → 挂进测试组
-    ship.py logs       把失败流水线的日志压到能读的长度
-    ship.py status     分发状态速查（比 doctor 短）
-    ship.py init       生成 ship.config.json（可选，能从 project.yml 推断）
-    ship.py deps       检查/安装依赖
-
-建议顺序：`new`（或 `rename`）→ `deps` → `init` → `doctor` → `setup`（仅首次）→ `secrets`（仅首次）→ `release`。失败后跑 `logs`。
-
-## 为什么要有 doctor
-
-iOS 这条链最气人的地方是：**失败总是发生在最后一步**。
-编译过了、签名过了、IPA 导出了，然后上传时 Apple 说版本号不对。
-或者上传成功了，TestFlight 里却是空的——因为没分配测试组。
-
-这些都是「前面全绿、最后一秒才炸」。doctor 的意义就是把最后一秒的失败
-提前到第一秒，并且直接告诉你怎么修。
-
-## 复用别人的证书
-
-同一份 Apple 开发者账号下，**一张 Distribution 证书可以签无数个 App**（团队最多 2 张）。
-所以新项目不用重新申请证书，用 `--reuse-cert` 指向旧项目的 cert 目录即可：
-
-    ship.py setup --reuse-cert ../old-project/tools/cert
-
-脚本会比对公钥，确认私钥和证书真的是配对的，不配对直接拒绝，不会导出一个
-永远签不过的 p12。
+    ship.py new          从 template 建一个新项目（复制 + 改名一次做完）
+    ship.py rename       一次改完工程名与 Bundle ID（11 处，手工改必漏）
+    ship.py doctor       全面体检，只读，不改变任何东西（支持 --json）
+    ship.py setup        首次配置：证书 + p12 + 主包/扩展描述文件 + 权限核验 + secrets.txt
+    ship.py cert-export  导出干净的 .p12 + .mobileprovision 证书包（供 uni-app / Flutter / rcodesign 用）
+    ship.py secrets      把 secrets.txt 里的值写进 GitHub 仓库
+    ship.py upload       纯 Python 跨平台直传 .ipa 到 TestFlight（无需 Mac / Fastlane，可选 --attach）
+    ship.py release      发版：build 号 +1 → 推送 → 触发构建 → 等 VALID → 挂进测试组
+    ship.py logs         把失败流水线的日志压到能读的长度（支持 --json）
+    ship.py status       分发状态速查（支持 --json）
+    ship.py init         生成 ship.config.json（可从 project.yml 或 *.xcodeproj 推断）
+    ship.py deps         检查/安装依赖
 """
 
 import argparse
+import base64
+import hashlib
 import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
 # Windows 控制台默认按 GBK(cp936) 解码管道输出，而 Python 3 往管道写 UTF-8，
-# 结果中文全变「鏈湴鏉愭枡」这种乱码。这里强制 stdout/stderr 走 UTF-8，
-# 配合 ship.cmd 里的 `chcp 65001` 一起用。
+# 结果中文全变乱码。这里强制 stdout/stderr 走 UTF-8，配合 ship.cmd 里的 `chcp 65001` 一起用。
 if sys.platform == "win32":
     for stream in (sys.stdout, sys.stderr):
         try:
@@ -87,10 +73,7 @@ def _default_cert_dir():
 # ------------------------------------------------------------------ 模块加载
 
 def _load_module(alias, filename):
-    """加载同目录下的脚本。
-
-    文件名里有连字符（apple-auto.py），不能直接 import，只能走 spec。
-    """
+    """加载同目录下的脚本（文件名里有连字符 apple-auto.py，走 spec）。"""
     import importlib.util
     path = HERE / filename
     if not path.exists():
@@ -102,9 +85,9 @@ def _load_module(alias, filename):
     return mod
 
 
-aa = _load_module("apple_auto", "apple-auto.py")      # JWT / HTTP / p8 查找
-tf = _load_module("testflight_tools", "testflight.py")  # 测试组 / 分发
-sc = _load_module("ship_config", "shipconfig.py")     # 项目配置
+aa = _load_module("apple_auto", "apple-auto.py")      # JWT / HTTP / p8 / CMS
+tf = _load_module("testflight_tools", "testflight.py")  # 测试组 / 分发 / buildUploads
+sc = _load_module("ship_config", "shipconfig.py")     # 项目配置（project.yml + .xcodeproj）
 
 
 # ------------------------------------------------------------------ 终端输出
@@ -125,7 +108,6 @@ class C:
 
 
 if os.name == "nt" and not os.environ.get("WT_SESSION"):
-    # 老 cmd 不支持 ANSI，不去污染输出
     if not os.environ.get("TERM"):
         C.off()
 
@@ -153,11 +135,7 @@ def note(msg):
 # ------------------------------------------------------------------ 小工具
 
 def gh(*args, check=False):
-    """调 gh CLI。返回 (returncode, stdout, stderr)。
-
-    注意 errors='replace'：gh 在 Windows 上偶尔吐出非 UTF-8 字节，
-    不兜住会直接抛 UnicodeDecodeError，把真正的错误信息盖掉。
-    """
+    """调 gh CLI。返回 (returncode, stdout, stderr)。"""
     try:
         r = subprocess.run(["gh"] + list(args), capture_output=True, text=True,
                            errors="replace", cwd=str(IOS_DIR))
@@ -169,11 +147,7 @@ def gh(*args, check=False):
 
 
 def git(*args):
-    """调 git。返回 (returncode, stdout, stderr)。
-
-    cwd 用 IOS_DIR 而不是仓库根：ios/ 可能只是大仓库的一个子目录，
-    在这里跑 `git ls-files` 只会列出 ios/ 下的文件，正好是我们关心的范围。
-    """
+    """调 git。返回 (returncode, stdout, stderr)。"""
     try:
         r = subprocess.run(["git"] + list(args), capture_output=True, text=True,
                            errors="replace", cwd=str(IOS_DIR))
@@ -183,7 +157,6 @@ def git(*args):
 
 
 # 哪些文件名一旦被 git 跟踪就必须立刻处理。
-# 判断只看路径和扩展名，不读内容——读内容会把密码读进内存，没必要。
 SENSITIVE_SUFFIX = (".p8", ".p12", ".key", ".mobileprovision", ".cer")
 SENSITIVE_NAME = ("secrets.txt", "AuthKey.p8")
 
@@ -206,86 +179,175 @@ def find_tracked_secrets():
             if line.strip() and is_sensitive_path(line.strip())]
 
 
+def _has_ios_project(ios_dir=None):
+    """判断目录内是否存在可识别的 iOS 工程（project.yml、*.xcodeproj 或 ship.config.json）。"""
+    d = Path(ios_dir) if ios_dir else IOS_DIR
+    if (d / "project.yml").is_file() or (d / "ship.config.json").is_file():
+        return True
+    if sc.find_xcodeproj(d) is not None:
+        return True
+    return False
+
+
+def read_project_version(ios_dir=None):
+    """读取项目版本信息，返回 (marketing, build, source_label)。"""
+    d = Path(ios_dir) if ios_dir else IOS_DIR
+    return sc.read_project_version_info(d)
+
+
 def read_pyproject_version():
-    """从 project.yml 读出版本号。返回 (marketing, build) 或 (None, None)。"""
-    p = IOS_DIR / "project.yml"
-    if not p.exists():
-        return None, None
-    txt = p.read_text(encoding="utf-8")
-    m = re.search(r'MARKETING_VERSION:\s*"?([\w.]+)"?', txt)
-    b = re.search(r'CURRENT_PROJECT_VERSION:\s*"?(\d+)"?', txt)
-    return (m.group(1) if m else None), (int(b.group(1)) if b else None)
+    """向后兼容别名：返回 (marketing, build)。"""
+    mv, bv, _src = read_project_version(IOS_DIR)
+    return mv, bv
 
 
-def bump_build_number():
-    """把 CURRENT_PROJECT_VERSION 加一，返回新值。
+def bump_build_number(ios_dir=None):
+    """把构建号（CURRENT_PROJECT_VERSION）加一，返回 (old, new)。同时支持 project.yml 与 *.xcodeproj。"""
+    d = Path(ios_dir) if ios_dir else IOS_DIR
+    try:
+        old, new, _files = sc.bump_project_build_number(d)
+        return old, new
+    except RuntimeError as e:
+        sys.exit(str(e))
 
-    上传不可撤销，占掉的 build 号拿不回来，所以每次发版必须换号。
-    这一步以前靠人记，忘一次就要多等一轮构建。
+
+# ------------------------------------------------------------------ 零依赖 PNG 图标字节头检测
+
+def _inspect_png_icon(png_path):
+    """用 Python 标准库直接解析 PNG 头部（IHDR 与 tRNS chunk），零 Pillow 依赖。
+
+    提前在本地 1 毫秒抓出导致云端最后一秒 `ITMS-90022` 失败的隐患：
+      - `color_type in (4, 6)`（Grayscale+Alpha 或 RGBA）或含 `tRNS` 透明块 → 带透明通道
+      - 尺寸不是 `1024×1024`
     """
-    p = IOS_DIR / "project.yml"
-    txt = p.read_text(encoding="utf-8")
-    m = re.search(r'(CURRENT_PROJECT_VERSION:\s*"?)(\d+)("?)', txt)
-    if not m:
-        sys.exit("project.yml 里没找到 CURRENT_PROJECT_VERSION。")
-    old = int(m.group(2))
-    new = old + 1
-    txt = txt[:m.start()] + f'{m.group(1)}{new}{m.group(3)}' + txt[m.end():]
-    p.write_text(txt, encoding="utf-8")
-    return old, new
+    p = Path(png_path)
+    try:
+        with open(p, "rb") as f:
+            sig = f.read(8)
+            if sig != b"\x89PNG\r\n\x1a\n":
+                return {"valid": False, "error": "不是有效的 PNG 文件头"}
+            ihdr_hdr = f.read(8)
+            if len(ihdr_hdr) < 8:
+                return {"valid": False, "error": "PNG IHDR 头截断"}
+            ihdr_len, ihdr_type = struct.unpack(">I4s", ihdr_hdr)
+            if ihdr_type != b"IHDR" or ihdr_len < 13:
+                return {"valid": False, "error": "首块不是合法的 IHDR"}
+            ihdr_data = f.read(ihdr_len)
+            if len(ihdr_data) < 13:
+                return {"valid": False, "error": "IHDR 数据截断"}
+            width, height, bit_depth, color_type = struct.unpack(">IIBB", ihdr_data[:10])
+            f.seek(4, os.SEEK_CUR)  # skip IHDR CRC
 
+            has_trns = False
+            # 逐块跳过数据区，只看 8 字节 chunk 头是否出现 tRNS（微秒级，不读像素进内存）
+            for _ in range(4096):
+                ch_hdr = f.read(8)
+                if len(ch_hdr) < 8:
+                    break
+                c_len, c_type = struct.unpack(">I4s", ch_hdr)
+                if c_type == b"tRNS":
+                    has_trns = True
+                    break
+                if c_type in (b"IDAT", b"IEND"):
+                    # PNG 规范要求 tRNS 必须出现在首个 IDAT 之前
+                    break
+                f.seek(c_len + 4, os.SEEK_CUR)
+
+            has_alpha = (color_type in (4, 6)) or has_trns
+            return {
+                "valid": True,
+                "width": width,
+                "height": height,
+                "bit_depth": bit_depth,
+                "color_type": color_type,
+                "has_trns": has_trns,
+                "has_alpha": has_alpha,
+            }
+    except OSError as e:
+        return {"valid": False, "error": str(e)}
+
+
+def _locate_appiconset(ios_dir, cfg):
+    """定位主应用的 Assets.xcassets/AppIcon.appiconset 目录。"""
+    ios_dir = Path(ios_dir)
+    xcode_dir = cfg.get("xcodeDir") or cfg.get("scheme")
+    if xcode_dir:
+        cand = ios_dir / xcode_dir / "Assets.xcassets" / "AppIcon.appiconset"
+        if cand.is_dir():
+            return cand
+    # 针对 Capacitor / Flutter / 原生嵌套目录做兜底搜索（排除 Pods / build / DerivedData）
+    try:
+        for hit in sorted(ios_dir.rglob("AppIcon.appiconset")):
+            if not hit.is_dir():
+                continue
+            low_parts = {pt.lower() for pt in hit.parts}
+            if low_parts & {"pods", "build", "deriveddata", ".git", "node_modules", "watch"}:
+                continue
+            return hit
+    except Exception:
+        pass
+    if xcode_dir:
+        return ios_dir / xcode_dir / "Assets.xcassets" / "AppIcon.appiconset"
+    return None
+
+
+# ------------------------------------------------------------------ p8 与 JWT 解析
 
 def resolve_p8(args, secrets, cert_dir):
-    """找一个能用的 .p8，返回路径或 (None, 原因)。
+    """找一个能用的 .p8，返回 (路径str, None) 或 (None, 原因)。
 
-    四级兜底，因为这一步最容易卡住人：
+    四级兜底：
       1. 命令行 --p8
-      2. cert_dir 及其上一级目录里的 AuthKey_*.p8（脚本和材料常分开放）
-      3. apple-auto.py 的常规搜索（cwd / tools / 下载 / 桌面）
-      4. **从 secrets.txt 里的 ASC_KEY_CONTENT 反解**——它本来就是 p8 的 base64，
-         存过 secrets 就一定有。这样即使原始 .p8 丢了也能继续用。
+      2. cert_dir 及其上一级目录里的 AuthKey_*.p8
+      3. apple-auto.py 的常规搜索（正确取列表第一项 found[0]！）
+      4. 环境变量或 secrets.txt 里的 ASC_KEY_CONTENT / ASC_KEY_P8（同时兼容原始 PEM 与 Base64）
     """
-    if args.p8:
-        p = Path(args.p8)
+    p8_arg = getattr(args, "p8", "") or ""
+    if p8_arg:
+        p = Path(p8_arg)
         return (str(p), None) if p.exists() else (None, f"--p8 指向的文件不存在：{p}")
 
     if cert_dir:
         for d in (Path(cert_dir), Path(cert_dir).parent):
             if d.is_dir():
-                hits = sorted(d.glob("AuthKey_*.p8"))
+                hits = sorted(d.glob("AuthKey_*.p8"), key=lambda x: x.stat().st_mtime, reverse=True)
                 if hits:
                     return str(hits[0]), None
 
     found = aa.find_p8()
     if found:
-        return str(found), None
+        picked = found[0] if isinstance(found, (list, tuple)) else str(found)
+        return str(picked), None
 
-    # 最后一招：从 secrets 里解出来
-    b64 = secrets.get("ASC_KEY_CONTENT")
-    if b64:
-        import base64
-        import tempfile
-        try:
-            raw = base64.b64decode(b64)
-            if b"PRIVATE KEY" in raw:
-                fd, tmp = tempfile.mkstemp(prefix="AuthKey_", suffix=".p8")
-                with os.fdopen(fd, "wb") as f:
-                    f.write(raw)
+    raw_key = (
+        os.environ.get("ASC_KEY_CONTENT")
+        or os.environ.get("ASC_KEY_P8")
+        or (secrets or {}).get("ASC_KEY_CONTENT")
+        or (secrets or {}).get("ASC_KEY_P8")
+        or ""
+    )
+    if raw_key:
+        pem_bytes = aa.decode_p8_text(raw_key)
+        if pem_bytes:
+            fd, tmp = tempfile.mkstemp(prefix="AuthKey_", suffix=".p8")
+            with os.fdopen(fd, "wb") as f:
+                f.write(pem_bytes)
+            try:
                 os.chmod(tmp, 0o600)
-                return tmp, None
-        except Exception:
-            pass
+            except Exception:
+                pass
+            return tmp, None
 
-    return None, ("找不到 AuthKey_*.p8，secrets.txt 里也没有可用的 ASC_KEY_CONTENT")
+    return None, "找不到 AuthKey_*.p8，secrets.txt 里也没有可用的 ASC_KEY_CONTENT"
 
 
 def api_token(args):
-    """签一个 JWT。凭据来源优先级：参数 > cert_dir 里的 secrets.txt。"""
+    """签一个 JWT。凭据来源优先级：参数 > 环境变量 > cert_dir 里的 secrets.txt。"""
     cert_dir = args.cert_dir or (str(_default_cert_dir()) if _ENV_IOS_DIR else None)
     secrets = tf.read_secrets(cert_dir)
     p8, why = resolve_p8(args, secrets, cert_dir)
-    issuer = args.issuer or secrets.get("ASC_ISSUER_ID")
-    key_id = args.key_id or secrets.get("ASC_KEY_ID")
+    issuer = args.issuer or os.environ.get("ASC_ISSUER_ID", "").strip() or secrets.get("ASC_ISSUER_ID")
+    key_id = args.key_id or os.environ.get("ASC_KEY_ID", "").strip() or secrets.get("ASC_KEY_ID")
     if not p8:
         return None, secrets, why
     if not issuer:
@@ -300,33 +362,94 @@ def api_token(args):
 # ------------------------------------------------------------------ doctor
 
 class Report:
-    """收集体检结果，最后统一汇总。"""
+    """收集体检结果，同时支持人类可读配色终端输出与 `--json` 结构化输出。"""
 
-    def __init__(self):
+    def __init__(self, json_mode=False):
+        self.json_mode = bool(json_mode)
         self.blocks = 0
+        self.current_title = ""
         self.warnings = []
         self.blockers = []
+        self.warning_items = []
+        self.blocker_items = []
+        self.checks = []
 
     def start(self, title):
         self.blocks += 1
-        h(f"{self.blocks}. {title}")
+        self.current_title = title
+        if not self.json_mode:
+            h(f"{self.blocks}. {title}")
+
+    def note(self, msg):
+        if not self.json_mode:
+            note(msg)
 
     def ok(self, msg, detail=""):
-        ok(msg, detail)
+        if not self.json_mode:
+            ok(msg, detail)
+        self.checks.append({
+            "group": self.blocks,
+            "groupTitle": self.current_title,
+            "status": "ok",
+            "message": msg,
+            "detail": detail,
+        })
 
     def warn(self, msg, detail="", fix=""):
-        warn(msg, detail)
-        # 同一件事会在多个分组里被检查到（比如缺 p8，第 1 组和第 2 组都会发现，
-        # 但给的修复提示角度不同）。按消息文本去重，保留第一次的提示。
+        if not self.json_mode:
+            warn(msg, detail)
+        self.checks.append({
+            "group": self.blocks,
+            "groupTitle": self.current_title,
+            "status": "warn",
+            "message": msg,
+            "detail": detail,
+            "fix": fix,
+        })
         if not any(m == msg for m, _ in self.warnings):
             self.warnings.append((msg, fix))
+            self.warning_items.append({
+                "group": self.blocks,
+                "message": msg,
+                "detail": detail,
+                "fix": fix,
+            })
 
     def bad(self, msg, detail="", fix=""):
-        bad(msg, detail)
+        if not self.json_mode:
+            bad(msg, detail)
+        self.checks.append({
+            "group": self.blocks,
+            "groupTitle": self.current_title,
+            "status": "bad",
+            "message": msg,
+            "detail": detail,
+            "fix": fix,
+        })
         if not any(m == msg for m, _ in self.blockers):
             self.blockers.append((msg, fix))
+            self.blocker_items.append({
+                "group": self.blocks,
+                "message": msg,
+                "detail": detail,
+                "fix": fix,
+            })
 
-    def summary(self):
+    def summary(self, extra=None):
+        exit_code = 1 if self.blockers else 0
+        if self.json_mode:
+            payload = {
+                "ok": exit_code == 0,
+                "exitCode": exit_code,
+                "blockers": self.blocker_items,
+                "warnings": self.warning_items,
+                "checks": self.checks,
+            }
+            if extra:
+                payload.update(extra)
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return exit_code
+
         print()
         if not self.blockers and not self.warnings:
             print(f"{C.G}全部通过，可以直接发版。{C.X}")
@@ -345,18 +468,81 @@ class Report:
                 if fix:
                     for line in fix.splitlines():
                         print(f"     {C.D}→ {line}{C.X}")
-        return 1 if self.blockers else 0
+        return exit_code
+
+
+def _audit_local_profile_on_report(rep, prof_path, label, expected_bid, want_groups, want_icloud):
+    """用标准库 plistlib 检查本地 .mobileprovision 的过期时间、Bundle ID 与 App Groups / iCloud 容器。"""
+    try:
+        p_info = aa.parse_mobileprovision(prof_path)
+        audit = aa.audit_profile_entitlements(
+            p_info,
+            expected_bundle_id=expected_bid,
+            expected_app_groups=want_groups,
+            expected_icloud_containers=want_icloud,
+        )
+    except Exception as e:
+        rep.bad(f"{label} 解析失败：{e}", fix="重跑 `ship.py setup` 重新下载描述文件")
+        return
+
+    if audit["expired"]:
+        exp_str = p_info["expirationDate"].date().isoformat() if p_info.get("expirationDate") else "?"
+        rep.bad(f"{label} 已过期（{exp_str}）", fix="重跑 `ship.py setup` 重新签发描述文件")
+        return
+    if not audit["bundleMatch"]:
+        rep.bad(
+            f"{label} 的 Bundle ID（{audit['profileBundleId']}）与工程（{expected_bid}）不匹配",
+            fix="重跑 `ship.py setup` 生成对应当前 Bundle ID 的描述文件",
+        )
+        return
+    if audit["missingAppGroups"]:
+        rep.bad(
+            f"{label} 缺少本地 .entitlements 声明的 App Groups：{', '.join(audit['missingAppGroups'])}",
+            fix=f"到 developer.apple.com/account/resources/identifiers/list 点开 {expected_bid}，\n"
+                f"勾选 App Groups 并关联上述容器后，重跑 `ship.py setup` 刷新描述文件",
+        )
+        return
+    if audit["missingIcloudContainers"]:
+        rep.bad(
+            f"{label} 缺少本地 .entitlements 声明的 iCloud 容器：{', '.join(audit['missingIcloudContainers'])}",
+            fix=f"到 developer.apple.com/account/resources/identifiers/list 点开 {expected_bid}，\n"
+                f"开启 iCloud (CloudKit) 并勾选上述容器后，重跑 `ship.py setup` 刷新描述文件",
+        )
+        return
+
+    exp_s = p_info["expirationDate"].date().isoformat() if p_info.get("expirationDate") else ""
+    extra_parts = [f"UUID {p_info.get('uuid') or '?'}"]
+    if exp_s:
+        extra_parts.append(f"到期 {exp_s}")
+    if want_groups:
+        extra_parts.append(f"App Groups 已核验 ({len(want_groups)})")
+    if want_icloud:
+        extra_parts.append(f"iCloud 容器已核验 ({len(want_icloud)})")
+    rep.ok(label, " · ".join(extra_parts))
+
+
+def _public_cfg_snapshot(cfg):
+    return {
+        k: v for k, v in (cfg or {}).items()
+        if not str(k).startswith("_") and v is not None
+    }
 
 
 def cmd_doctor(args):
-    rep = Report()
+    rep = Report(json_mode=getattr(args, "json", False))
     state = {}
+
+    def _finish():
+        return rep.summary({
+            "config": _public_cfg_snapshot(args.cfg),
+            "version": state.get("version"),
+        })
 
     # ---------- 1. 本地材料
     rep.start("本地材料")
     cert_dir = Path(args.cert_dir) if args.cert_dir else _default_cert_dir()
     secrets = tf.read_secrets(args.cert_dir or (str(cert_dir) if _ENV_IOS_DIR else None))
-    note(f"证书材料查找位置：{cert_dir}")
+    rep.note(f"证书材料查找位置：{cert_dir}")
 
     p8, p8_why = resolve_p8(args, secrets, cert_dir)
     if p8:
@@ -378,21 +564,28 @@ def cmd_doctor(args):
         else:
             missing_chain.append(f)
     if missing_chain:
-        # 三件套是一次性生成的，拆成三条阻塞项只会让第一次体检看起来更糟。
         rep.bad(f"证书链没生成（缺 {' / '.join(missing_chain)}）",
-                fix="跑 `ship.py setup` 一次生成私钥、证书、p12")
+                fix="跑 `ship.py setup`（建议已有证书时带 `--reuse-cert` 或 `--derive-key`）")
+
+    # 本地描述文件 CMS 内嵌权限核验（若已存在）
+    local_main_prof = cert_dir / "distribution.mobileprovision"
+    if local_main_prof.is_file():
+        _audit_local_profile_on_report(
+            rep,
+            local_main_prof,
+            "主包本地描述文件",
+            args.bundle_id,
+            args.cfg.get("appGroups"),
+            args.cfg.get("icloudContainers"),
+        )
 
     if secrets:
         rep.ok("secrets.txt", f"{len(secrets)} 个键")
     else:
         rep.warn("没有 cert/secrets.txt", fix="跑 `ship.py setup` 生成")
 
-    # 凭据有没有被 git 跟踪。
-    # 这一条比「本地文件在不在」重要得多：文件在本地只是方便，进了 Git
-    # 就是永久记录——删掉文件、加 .gitignore 都改不了已经提交的历史。
     tracked = find_tracked_secrets()
     if tracked is None:
-        # 第 7 组会再遇到一次；两处用同一句 msg，靠 Report 的去重合成一条
         rep.warn("这个目录不是 git 仓库", "跳过「凭据是否误提交」检查",
                  fix="`release` 要 commit + push，得先 git init 或 clone")
     elif tracked:
@@ -405,28 +598,62 @@ def cmd_doctor(args):
     else:
         rep.ok("凭据没有进 Git")
 
-    mv, bv = read_pyproject_version()
+    mv, bv, ver_src = read_project_version()
     if mv and bv is not None:
-        rep.ok("project.yml 版本", f"{mv} (build {bv})")
+        rep.ok(f"{ver_src or '工程'} 版本", f"{mv} (build {bv})")
         state["marketing"], state["build"] = mv, bv
+        state["version"] = {"marketing": mv, "build": bv, "source": ver_src}
     else:
-        rep.bad("project.yml 读不出版本号")
+        rep.bad(f"{ver_src or 'project.yml / project.pbxproj'} 读不出版本号",
+                fix="确认 project.yml 或 *.xcodeproj 中配置了 MARKETING_VERSION 与 CURRENT_PROJECT_VERSION")
 
-    # 图标——缺了上传时才报 90713，很容易拖到最后
-    xcode_dir = args.cfg.get("xcodeDir") or args.cfg.get("scheme")
-    icon = (IOS_DIR / xcode_dir / "Assets.xcassets" / "AppIcon.appiconset") if xcode_dir else None
-    if icon and icon.is_dir() and any(icon.glob("*.png")):
-        rep.ok("App 图标")
+    # 图标尺寸与 Alpha 透明通道字节头预检（提前拦截云端最后一步 ITMS-90022 / 90713）
+    icon = _locate_appiconset(IOS_DIR, args.cfg)
+    png_files = sorted(icon.glob("*.png")) if (icon and icon.is_dir()) else []
+    if png_files:
+        alpha_bad = []
+        corrupt_bad = []
+        has_1024 = False
+        dims_seen = []
+        for pf in png_files:
+            info = _inspect_png_icon(pf)
+            if not info.get("valid"):
+                corrupt_bad.append(f"{pf.name}（{info.get('error')}）")
+                continue
+            w, h_px = info["width"], info["height"]
+            dims_seen.append(f"{pf.name}:{w}×{h_px}")
+            if w == 1024 and h_px == 1024:
+                has_1024 = True
+            if info["has_alpha"]:
+                why_alpha = "tRNS 透明块" if info.get("has_trns") else f"color_type={info['color_type']}"
+                alpha_bad.append(f"{pf.name}（{why_alpha}）")
+
+        if corrupt_bad:
+            rep.bad(f"App 图标文件损坏：{', '.join(corrupt_bad)}",
+                    fix="重新导出合法的不透明 1024×1024 PNG，或跑 `python tools/make-icon.py`")
+        elif alpha_bad:
+            rep.bad(f"App 图标含 Alpha 透明通道：{', '.join(alpha_bad)}",
+                    detail="上传会触发 ITMS-90022 被拒",
+                    fix="App Store 要求图标完全不透明（RGB 无 alpha 通道、无 tRNS 块）。\n"
+                        "跑 `python tools/make-icon.py <原图> --out "
+                        + (str(icon) if icon else "App/Assets.xcassets/AppIcon.appiconset")
+                        + "` 一键去透明并生成 1024×1024 图标")
+        elif not has_1024:
+            rep.bad(f"AppIcon.appiconset 缺少 1024×1024 图标（当前：{', '.join(dims_seen[:3])}）",
+                    detail="上传会触发 ITMS-90022 / 90704 被拒",
+                    fix="放入 1024×1024 无 alpha 的 PNG，或跑 `python tools/make-icon.py`")
+        else:
+            rep.ok("App 图标", "1024×1024 · 无 Alpha 透明通道")
     elif icon and icon.is_dir():
         rep.warn("AppIcon.appiconset 目录是空的",
                  fix="放一张 1024×1024 无 alpha 的 png 进去，或跑 `python tools/make-icon.py`")
     else:
         rep.warn("没找到 App 图标",
                  fix="上传时才会报 90713 Missing CFBundleIconName / 90022 Missing 120x120\n"
-                     "需要 <源码目录>/Assets.xcassets/AppIcon.appiconset/ 和 project.yml 里的\n"
-                     "ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon（这一行不能少）")
+                     "需要 <源码目录>/Assets.xcassets/AppIcon.appiconset/ 和\n"
+                     "ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon")
 
-    # 多 Target 扩展（WidgetKit / ShareExtension 等）：提前在本地阶段列出独立签名与 App Groups 要求
+    # 多 Target 扩展（WidgetKit / ShareExtension / WatchApp2 等）
     extensions = args.cfg.get("extensions") or []
     for ext in extensions:
         if not isinstance(ext, dict):
@@ -435,9 +662,10 @@ def cmd_doctor(args):
         ext_bid = (ext.get("bundleId") or "").strip()
         ext_prof = (ext.get("profileName") or f"{ext_name} AppStore").strip()
         ext_groups = [g for g in (ext.get("appGroups") or []) if g]
+        ext_icloud = [c for c in (ext.get("icloudContainers") or []) if c]
         if not ext_bid:
             rep.bad(f"扩展 Target「{ext_name}」缺少 PRODUCT_BUNDLE_IDENTIFIER",
-                    fix="在 project.yml 对应 app-extension target 下补上 PRODUCT_BUNDLE_IDENTIFIER")
+                    fix="在工程配置对应扩展 target 下补上 PRODUCT_BUNDLE_IDENTIFIER")
         elif args.bundle_id and not ext_bid.startswith(args.bundle_id + "."):
             rep.bad(f"扩展「{ext_name}」的 Bundle ID（{ext_bid}）不是主包 {args.bundle_id}.* 的子前缀",
                     fix=f"Apple 要求内嵌扩展的 Bundle ID 必须以 {args.bundle_id}. 开头")
@@ -445,50 +673,58 @@ def cmd_doctor(args):
             detail = f"{ext_bid} · 需独立描述文件「{ext_prof}」"
             if ext_groups:
                 detail += f" · App Groups: {', '.join(ext_groups)}"
+            if ext_icloud:
+                detail += f" · iCloud: {', '.join(ext_icloud)}"
             rep.ok(f"扩展 Target：{ext_name}", detail)
+
+            local_ext_prof = cert_dir / "profiles" / f"{ext_bid}.mobileprovision"
+            if local_ext_prof.is_file():
+                _audit_local_profile_on_report(
+                    rep,
+                    local_ext_prof,
+                    f"扩展本地描述文件（{ext_name}）",
+                    ext_bid,
+                    ext_groups,
+                    ext_icloud,
+                )
 
     # ---------- 2. 凭据与账号
     rep.start("凭据与账号")
-    # make_jwt 里一 import 就抛 ModuleNotFoundError，把「装个包」这件事
-    # 变成一段谁也看不懂的堆栈。先拦下来，后面几组都要用它，直接收尾。
     if not check_dep("import cryptography"):
         rep.bad("缺 python 包 cryptography",
                 fix="跑 `python tools/ship.py deps`\n"
                     "它负责证书申请与 API 鉴权（生成 CSR、签 ES256 JWT），\n"
                     "缺了它第 2 组之后的检查都跑不了")
-        return rep.summary()
+        return _finish()
     token, secrets, err = api_token(args)
     if err:
         rep.bad(err, fix="确认 cert/secrets.txt 里有 ASC_KEY_ID / ASC_ISSUER_ID")
-        rep.summary()
-        return 1
+        return _finish()
 
     st, r = aa.api("GET", "/v1/bundleIds?limit=1", token)
     if st == 401:
         rep.bad("API Key 被拒（401）",
                 fix="可能用了推送密钥；或 Key ID / Issuer ID 抄错；或密钥已吊销")
-        rep.summary()
-        return 1
+        return _finish()
     if st == 403:
         rep.bad("API Key 权限不足（403）",
                 fix="建密钥时 Access 要选 App Manager 或 Admin；且必须是团队密钥，不是个人密钥")
-        rep.summary()
-        return 1
+        return _finish()
     if st != 200:
         rep.bad(f"鉴权请求失败 HTTP {st}", aa.api_err(r))
-        rep.summary()
-        return 1
+        return _finish()
     rep.ok("JWT 签名与鉴权")
 
     bundle_id = args.bundle_id
     st, r = aa.api("GET", f"/v1/bundleIds?filter[identifier]={bundle_id}", token)
-    ids = r.get("data", []) if st < 300 else []
+    ids = [
+        it for it in (r.get("data", []) if st < 300 else [])
+        if (it.get("attributes") or {}).get("identifier") == bundle_id
+    ]
     bundle_ok = bool(ids)
     if bundle_ok:
         rep.ok("Bundle ID 已注册", bundle_id)
     else:
-        # 不在这里 return：后面「证书 / 描述文件 / GitHub」三组不依赖它，
-        # 提前返回的话用户要改一处跑一次，改三处就得跑四轮。
         rep.bad(f"Bundle ID 未注册：{bundle_id}",
                 fix="跑 `ship.py setup` 会自动建；或先在后台 Identifiers 里建一个")
 
@@ -497,22 +733,24 @@ def cmd_doctor(args):
             continue
         ext_name = ext.get("name") or "Extension"
         ext_bid = (ext.get("bundleId") or "").strip()
-        ext_prof = (ext.get("profileName") or f"{ext_name} AppStore").strip()
         if not ext_bid:
             continue
         st_e, r_e = aa.api("GET", f"/v1/bundleIds?filter[identifier]={ext_bid}", token)
-        if st_e < 300 and r_e.get("data"):
+        exact_ext = [
+            it for it in (r_e.get("data") or [])
+            if (it.get("attributes") or {}).get("identifier") == ext_bid
+        ] if st_e < 300 else []
+        if exact_ext:
             rep.ok(f"扩展 Bundle ID 已注册（{ext_name}）", ext_bid)
         else:
             rep.bad(f"扩展 Bundle ID 未注册：{ext_bid}（{ext_name}）",
-                    fix=f"用 --reuse-cert 复用团队证书并为扩展注册 Bundle ID 与描述文件：\n"
-                        f"python tools/apple-auto.py --bundle-id {ext_bid} --profile \"{ext_prof}\" --reuse-cert {cert_dir}")
+                    fix="跑 `ship.py setup` 会自动为主包和全部扩展注册 Bundle ID 与描述文件")
 
     # ---------- 3. App 记录
     rep.start("App 记录")
     app = None
     if not bundle_ok:
-        note("跳过：Bundle ID 还没注册，不会有 App 记录")
+        rep.note("跳过：Bundle ID 还没注册，不会有 App 记录")
     else:
         st, r = aa.api("GET", f"/v1/apps?filter[bundleId]={bundle_id}", token)
         apps = r.get("data", []) if st < 300 else []
@@ -547,17 +785,37 @@ def cmd_doctor(args):
                    f"到期 {exp}")
         if len(dist) >= 2:
             rep.warn(f"已有 {len(dist)} 张 Distribution 证书（团队上限 2 张）",
-                     fix="新项目请用 --reuse-cert 复用，别再申请，否则名额用光只能吊销")
+                     fix="新项目请用 --reuse-cert 或 --derive-key 复用，别再随机新申请")
 
-    # ---------- 5. 描述文件
+    # ---------- 5. 描述文件与远端 CMS 权限核验
     rep.start("描述文件")
-    st, r = aa.api("GET", f"/v1/profiles?filter[profileType]=IOS_APP_STORE&limit=50", token)
+    st, r = aa.api("GET", "/v1/profiles?filter[profileType]=IOS_APP_STORE&limit=50", token)
     profs = r.get("data", []) if st < 300 else []
-    mine = [p for p in profs if (p["attributes"].get("name") or "").startswith(args.profile.split()[0])]
+    prof_prefix = args.profile.split()[0] if args.profile else ""
+    mine = [
+        p for p in profs
+        if (p["attributes"].get("name") or "") == args.profile
+        or (prof_prefix and (p["attributes"].get("name") or "").startswith(prof_prefix))
+    ]
     if mine:
         for p in mine:
-            exp = (p["attributes"].get("expirationDate") or "")[:10]
-            rep.ok(p["attributes"]["name"], f"到期 {exp}")
+            p_attrs = p["attributes"]
+            exp = (p_attrs.get("expirationDate") or "")[:10]
+            rep.ok(p_attrs["name"], f"到期 {exp}")
+            if p_attrs.get("profileContent") and (args.cfg.get("appGroups") or args.cfg.get("icloudContainers")):
+                try:
+                    raw_p = base64.b64decode(p_attrs["profileContent"])
+                    if p_attrs.get("name") == args.profile or len(mine) == 1:
+                        _audit_local_profile_on_report(
+                            rep,
+                            raw_p,
+                            f"远端描述文件权限（{p_attrs['name']}）",
+                            bundle_id,
+                            args.cfg.get("appGroups"),
+                            args.cfg.get("icloudContainers"),
+                        )
+                except Exception:
+                    pass
     else:
         rep.warn(f"没找到匹配「{args.profile}」的描述文件",
                  fix="跑 `ship.py setup` 生成；若 CI 里用的是别的名字，用 --profile 指定")
@@ -576,21 +834,36 @@ def cmd_doctor(args):
         ]
         if ext_matches:
             for p in ext_matches:
-                exp = (p["attributes"].get("expirationDate") or "")[:10]
-                rep.ok(f"扩展描述文件：{p['attributes']['name']}", f"到期 {exp}")
+                p_attrs = p["attributes"]
+                exp = (p_attrs.get("expirationDate") or "")[:10]
+                rep.ok(f"扩展描述文件：{p_attrs['name']}", f"到期 {exp}")
+                if p_attrs.get("profileContent") and (ext.get("appGroups") or ext.get("icloudContainers")):
+                    try:
+                        raw_ep = base64.b64decode(p_attrs["profileContent"])
+                        if p_attrs.get("name") == ext_prof or len(ext_matches) == 1:
+                            _audit_local_profile_on_report(
+                                rep,
+                                raw_ep,
+                                f"远端扩展权限（{p_attrs['name']}）",
+                                ext_bid,
+                                ext.get("appGroups"),
+                                ext.get("icloudContainers"),
+                            )
+                    except Exception:
+                        pass
         else:
             rep.warn(f"没找到扩展「{ext_name}」的描述文件「{ext_prof}」",
-                     fix=f"多 Target 归档要求每个 app-extension 各配一份 App Store 描述文件（Bundle ID: {ext_bid or '?'}）")
+                     fix=f"跑 `ship.py setup` 会自动为扩展生成描述文件（Bundle ID: {ext_bid or '?'}）")
 
     # ---------- 6. 构建与分发
     rep.start("构建与分发")
     if app is None:
-        note("跳过：这一组依赖 App 记录，上面那条建完再跑一次")
+        rep.note("跳过：这一组依赖 App 记录，上面那条建完再跑一次")
     else:
         st, r = aa.api("GET", f"/v1/builds?filter[app]={app['id']}&sort=-version&limit=5", token)
         builds = r.get("data", []) if st < 300 else []
         if not builds:
-            rep.warn("还没有任何构建", fix="跑 `ship.py release`")
+            rep.warn("还没有任何构建", fix="跑 `ship.py release` 或 `ship.py upload <file.ipa>`")
         else:
             latest = builds[0]
             ver = latest["attributes"]["version"]
@@ -598,16 +871,15 @@ def cmd_doctor(args):
             rep.ok(f"最新 build {ver}", ps) if ps == "VALID" else rep.warn(f"最新 build {ver}", ps)
 
             if bv is not None and ver == str(bv):
-                rep.ok("build 号已用掉", f"project.yml 现在是 {bv}，就是这一个")
+                rep.ok("build 号已用掉", f"{ver_src or '工程'} 现在是 {bv}，就是这一个")
                 rep.warn(f"下次发版会撞号：build {bv} 已经上传过，且上传不可撤销",
                          fix="跑 `ship.py release`，它会自动 +1")
-            elif bv is not None and int(ver) > bv:
-                rep.bad(f"project.yml 的 build 号（{bv}）比线上最新的（{ver}）还小",
+            elif bv is not None and str(ver).isdigit() and int(ver) > bv:
+                rep.bad(f"{ver_src or '工程'} 的 build 号（{bv}）比线上最新的（{ver}）还小",
                         fix="上传会被拒：bundle version must be higher than previously uploaded")
             else:
                 rep.ok("build 号可用", f"下一个将是 {bv + 1 if bv else '?'}")
 
-            # 测试组是「上传成功但装不上」的元凶
             st, g = aa.api("GET", f"/v1/betaGroups?filter[app]={app['id']}&limit=20", token)
             groups = g.get("data", []) if st < 300 else []
             internal = [x for x in groups if x["attributes"].get("isInternalGroup")]
@@ -616,7 +888,7 @@ def cmd_doctor(args):
                         fix="跑 `ship.py release`，或 `testflight.py attach`")
             else:
                 for grp in internal:
-                    gd, gb, gt = tf.group_detail(aa, token, grp["id"])
+                    _gd, gb, gt = tf.group_detail(aa, token, grp["id"])
                     vers = [x["attributes"]["version"] for x in gb]
                     mails = [x["attributes"].get("email") for x in gt]
                     if vers:
@@ -657,7 +929,10 @@ def cmd_doctor(args):
             rep.bad(f"缺 {len(miss)} 个 secrets：{', '.join(miss)}",
                     fix="跑 `ship.py secrets`")
         else:
-            rep.ok(f"{len(need)} 个 secrets 都在")
+            rep.ok(f"{len(need)} 个基础 secrets 都在")
+        if extensions and "IOS_EXTRA_PROFILES_JSON" not in have:
+            rep.warn("多 Target 工程缺少仓库 Secret：IOS_EXTRA_PROFILES_JSON",
+                     fix="跑 `ship.py setup` 生成全部扩展描述文件后，再跑 `ship.py secrets` 同步")
 
     rc, out, _ = gh("run", "list", "--workflow=ios.yml", "--limit", "1",
                     "--json", "databaseId,status,conclusion")
@@ -668,15 +943,49 @@ def cmd_doctor(args):
         except Exception:
             pass
 
-    return rep.summary()
+    return _finish()
 
 
-# ------------------------------------------------------------------ setup
+# ------------------------------------------------------------------ setup（含多 Target 循环与 CMS 权限核验）
+
+def _print_profile_audit(label, prof_bytes, expected_bid, want_groups, want_icloud):
+    """在 setup 阶段当场核验刚下载的 .mobileprovision 内嵌权限并打印结果。"""
+    try:
+        p_info = aa.parse_mobileprovision(prof_bytes)
+        audit = aa.audit_profile_entitlements(
+            p_info,
+            expected_bundle_id=expected_bid,
+            expected_app_groups=want_groups,
+            expected_icloud_containers=want_icloud,
+        )
+    except Exception as e:
+        warn(f"{label} CMS 解析失败：{e}")
+        return False
+
+    if audit["missingAppGroups"]:
+        warn(
+            f"{label} 缺少本地 .entitlements 声明的 App Groups：{', '.join(audit['missingAppGroups'])}",
+            f"去 developer.apple.com → Identifiers → {expected_bid} 勾选并配置 App Groups 后重跑 setup",
+        )
+        return False
+    if audit["missingIcloudContainers"]:
+        warn(
+            f"{label} 缺少本地 .entitlements 声明的 iCloud 容器：{', '.join(audit['missingIcloudContainers'])}",
+            f"去 developer.apple.com → Identifiers → {expected_bid} 配置 iCloud 容器后重跑 setup",
+        )
+        return False
+
+    notes = [f"UUID={p_info.get('uuid') or '?'}"]
+    if want_groups:
+        notes.append(f"App Groups={want_groups}")
+    if want_icloud:
+        notes.append(f"iCloud={want_icloud}")
+    ok(f"{label} 权限核验通过", " · ".join(notes))
+    return True
+
 
 def cmd_setup(args):
-    """转调 apple-auto.py。它已经把整条证书链做完了，这里只负责把参数对齐。"""
-    # --cert-dir 要真的生效：doctor 用它找材料，setup 却写死 tools/cert 的话，
-    # 用户指定了目录会两边对不上（材料写进 A、体检去 B 找）。
+    """首次配置或刷新签名：主包证书链 + 所有扩展描述文件 + 本地 CMS 权限核验 + secrets.txt。"""
     out_dir = Path(args.cert_dir) if args.cert_dir else _default_cert_dir()
     argv = [
         sys.executable, str(HERE / "apple-auto.py"),
@@ -684,28 +993,340 @@ def cmd_setup(args):
         "--profile", args.profile,
         "--out", str(out_dir),
     ]
+    if args.cfg.get("appName"):
+        argv += ["--app-name", args.cfg["appName"]]
     if args.p8:
         argv += ["--p8", args.p8]
     if args.key_id:
         argv += ["--key-id", args.key_id]
     if args.issuer:
         argv += ["--issuer-id", args.issuer]
+    if getattr(args, "derive_key", False):
+        argv += ["--derive-key"]
     if args.reuse_cert:
         argv += ["--reuse-cert", args.reuse_cert]
     if args.force:
         argv += ["--force"]
+
     print(f"{C.D}→ {' '.join(argv[1:])}{C.X}")
-    return subprocess.call(argv, cwd=str(IOS_DIR))
+    rc = subprocess.call(argv, cwd=str(IOS_DIR))
+    if rc != 0:
+        return rc
+
+    # 1. 核验主包刚下载的 .mobileprovision
+    main_prof_path = out_dir / "distribution.mobileprovision"
+    if main_prof_path.is_file():
+        h("描述文件 CMS 权限核验")
+        _print_profile_audit(
+            f"主包（{args.bundle_id}）",
+            main_prof_path.read_bytes(),
+            args.bundle_id,
+            args.cfg.get("appGroups"),
+            args.cfg.get("icloudContainers"),
+        )
+
+    # 2. 多 Target 扩展自动循环签发描述文件（复用同一张 cert_id，绝不重签证书）
+    extensions = [e for e in (args.cfg.get("extensions") or []) if isinstance(e, dict) and e.get("bundleId")]
+    if not extensions:
+        return 0
+
+    h(f"多 Target 扩展签名（共 {len(extensions)} 个扩展）")
+    cid_file = out_dir / "cert-id.txt"
+    cert_id = cid_file.read_text(encoding="utf-8").strip() if cid_file.is_file() else ""
+    args_for_tok = argparse.Namespace(
+        cert_dir=str(out_dir),
+        p8=args.p8,
+        key_id=args.key_id,
+        issuer=args.issuer,
+    )
+    token, secrets_map, tok_err = api_token(args_for_tok)
+    if tok_err or not token:
+        bad(f"无法为扩展签发 JWT：{tok_err or '未知错误'}")
+        return 1
+    if not cert_id:
+        bad("缺少 cert-id.txt，无法绑定团队证书签发扩展描述文件")
+        return 1
+
+    profiles_dir = out_dir / "profiles"
+    profiles_dir.mkdir(parents=True, exist_ok=True)
+    extra_profiles = []
+
+    for ext in extensions:
+        ext_name = ext.get("name") or "Extension"
+        ext_bid = ext["bundleId"].strip()
+        ext_prof = (ext.get("profileName") or f"{ext_name} AppStore").strip()
+        try:
+            res = aa.provision_bundle_and_profile(token, ext_bid, ext_name, ext_prof, cert_id)
+        except Exception as e:
+            bad(f"扩展「{ext_name}」（{ext_bid}）配置失败", str(e))
+            return 1
+
+        ext_bytes = res["profile_bytes"]
+        ext_file = profiles_dir / f"{ext_bid}.mobileprovision"
+        ext_file.write_bytes(ext_bytes)
+        ok(f"扩展描述文件已保存：profiles/{ext_file.name}", f"「{ext_prof}」")
+
+        _print_profile_audit(
+            f"扩展「{ext_name}」（{ext_bid}）",
+            ext_bytes,
+            ext_bid,
+            ext.get("appGroups"),
+            ext.get("icloudContainers"),
+        )
+        extra_profiles.append({
+            "name": ext_prof,
+            "bundleId": ext_bid,
+            "uuid": res.get("profile_uuid") or "",
+            "profileBase64": base64.b64encode(ext_bytes).decode("ascii"),
+        })
+
+    # 将 IOS_EXTRA_PROFILES_JSON 写入 secrets.txt（保持单行 JSON，与 `ship.py secrets` 100% 兼容）
+    sec_path = out_dir / "secrets.txt"
+    if sec_path.is_file() and extra_profiles:
+        extra_json = json.dumps(extra_profiles, ensure_ascii=False, separators=(",", ":"))
+        lines = [
+            ln for ln in sec_path.read_text(encoding="utf-8").splitlines()
+            if not ln.startswith("IOS_EXTRA_PROFILES_JSON=")
+        ]
+        lines.append(f"IOS_EXTRA_PROFILES_JSON={extra_json}")
+        sec_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        ok("已写入多 Target 扩展密钥", f"IOS_EXTRA_PROFILES_JSON（含 {len(extra_profiles)} 个扩展描述文件）")
+
+    return 0
+
+
+# ------------------------------------------------------------------ cert-export（独立办证导出模式）
+
+def cmd_cert_export(args):
+    """导出干净的 .p12 + .mobileprovision 证书包与指纹摘要（供 uni-app / HBuilderX / Flutter / rcodesign 使用）。"""
+    cert_dir = Path(args.cert_dir) if args.cert_dir else _default_cert_dir()
+    p12_src = cert_dir / "distribution.p12"
+    cer_src = cert_dir / "distribution.cer"
+    prof_src = cert_dir / "distribution.mobileprovision"
+
+    if not p12_src.is_file() or not prof_src.is_file():
+        msg = f"在 {cert_dir} 里还没找到生成好的 distribution.p12 或 distribution.mobileprovision"
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "error": msg, "fix": "先跑 `ship.py setup`"}, ensure_ascii=False, indent=2))
+            return 1
+        bad(msg)
+        note("请先运行 `python tools/ship.py setup` 生成证书链，再运行 `cert-export`。")
+        return 1
+
+    export_dir = Path(args.export_out or args.target or (IOS_DIR / "cert-export")).expanduser()
+    if not export_dir.is_absolute():
+        export_dir = (Path.cwd() / export_dir).resolve()
+    export_dir.mkdir(parents=True, exist_ok=True)
+
+    secrets_map = tf.read_secrets(str(cert_dir))
+    team_id = secrets_map.get("APPLE_TEAM_ID") or args.cfg.get("teamId") or ""
+    p12_password = secrets_map.get("IOS_CERT_PASSWORD") or ""
+
+    # 解析主描述文件与全部扩展描述文件
+    exported_profiles = []
+    candidates = []
+    profiles_subdir = cert_dir / "profiles"
+    if profiles_subdir.is_dir():
+        candidates.extend(sorted(profiles_subdir.glob("*.mobileprovision")))
+    if not candidates:
+        candidates.append(prof_src)
+    elif prof_src.is_file():
+        # 确保主包描述文件也在列表内
+        try:
+            main_bid = aa.parse_mobileprovision(prof_src).get("bundleId") or ""
+        except Exception:
+            main_bid = ""
+        if main_bid and not any(p.stem == main_bid for p in candidates):
+            candidates.insert(0, prof_src)
+
+    for pf in candidates:
+        raw = pf.read_bytes()
+        try:
+            p_info = aa.parse_mobileprovision(raw)
+            bid = p_info.get("bundleId") or pf.stem
+            if not team_id and p_info.get("teamId"):
+                team_id = p_info["teamId"]
+            exp_iso = p_info["expirationDate"].date().isoformat() if p_info.get("expirationDate") else ""
+            dest_pf = export_dir / f"{bid}.mobileprovision"
+            dest_pf.write_bytes(raw)
+            exported_profiles.append({
+                "bundleId": bid,
+                "name": p_info.get("name") or "",
+                "uuid": p_info.get("uuid") or "",
+                "expiresAt": exp_iso,
+                "appGroups": p_info.get("appGroups") or [],
+                "icloudContainers": p_info.get("icloudContainers") or [],
+                "path": str(dest_pf),
+            })
+        except Exception:
+            dest_pf = export_dir / pf.name
+            dest_pf.write_bytes(raw)
+            exported_profiles.append({
+                "bundleId": pf.stem,
+                "name": pf.stem,
+                "uuid": "",
+                "expiresAt": "",
+                "appGroups": [],
+                "icloudContainers": [],
+                "path": str(dest_pf),
+            })
+
+    primary_bid = args.bundle_id or (exported_profiles[0]["bundleId"] if exported_profiles else "distribution")
+    dest_p12 = export_dir / f"{primary_bid}.p12"
+    shutil.copyfile(p12_src, dest_p12)
+
+    # 密码单独写入受限权限文件，绝不在日志中明文回显密码片段（遵守 pitfalls 第 17 条）
+    pw_file = None
+    if p12_password:
+        pw_path = export_dir / "p12-password.txt"
+        pw_path.write_text(p12_password + "\n", encoding="utf-8")
+        try:
+            os.chmod(pw_path, 0o600)
+        except Exception:
+            pass
+        pw_file = str(pw_path)
+
+    # 提取证书指纹（SHA-1 / MD5，国内 App ICP 备案与跨端云打包常需核对）
+    cert_meta = {
+        "teamId": team_id,
+        "commonName": "",
+        "serialNumber": "",
+        "expiresAt": "",
+        "sha1Fingerprint": "",
+        "md5Fingerprint": "",
+    }
+    if cer_src.is_file():
+        cer_bytes = cer_src.read_bytes()
+        sha1_hex = hashlib.sha1(cer_bytes).hexdigest().upper()
+        md5_hex = hashlib.md5(cer_bytes).hexdigest().upper()
+        cert_meta["sha1Fingerprint"] = ":".join(sha1_hex[i:i + 2] for i in range(0, len(sha1_hex), 2))
+        cert_meta["md5Fingerprint"] = ":".join(md5_hex[i:i + 2] for i in range(0, len(md5_hex), 2))
+        if check_dep("import cryptography"):
+            try:
+                from cryptography import x509 as _x509
+                c_obj = _x509.load_der_x509_certificate(cer_bytes)
+                cn_list = c_obj.subject.get_attributes_for_oid(_x509.oid.NameOID.COMMON_NAME)
+                if cn_list:
+                    cert_meta["commonName"] = cn_list[0].value
+                cert_meta["serialNumber"] = format(c_obj.serial_number, "X")
+                end_utc = getattr(c_obj, "not_valid_after_utc", None) or c_obj.not_valid_after
+                cert_meta["expiresAt"] = end_utc.date().isoformat()
+            except Exception:
+                pass
+
+    summary = {
+        "ok": True,
+        "exportDir": str(export_dir),
+        "p12Path": str(dest_p12),
+        "p12PasswordFile": pw_file,
+        "certificate": cert_meta,
+        "profiles": exported_profiles,
+    }
+    (export_dir / "cert-summary.json").write_text(
+        json.dumps(summary, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    if getattr(args, "json", False):
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+        return 0
+
+    h("证书包导出完成")
+    ok("导出目录", str(export_dir))
+    ok("打包证书 (.p12)", dest_p12.name)
+    if pw_file:
+        ok("p12 密码文件", pw_file)
+    if cert_meta["sha1Fingerprint"]:
+        note(f"Team ID: {team_id or '?'}  到期: {cert_meta['expiresAt'] or '?'}")
+        note(f"SHA-1 指纹: {cert_meta['sha1Fingerprint']}")
+        note(f"MD5 指纹  : {cert_meta['md5Fingerprint']}")
+    for pf_item in exported_profiles:
+        ok(f"描述文件 ({pf_item['bundleId']})",
+           f"{Path(pf_item['path']).name} · UUID {pf_item['uuid'] or '?'}")
+    note("可直接用于 HBuilderX/uni-app 云打包、Flutter、Codemagic 或 rcodesign 本地签名。")
+    return 0
+
+
+# ------------------------------------------------------------------ upload（纯 Python 直传 .ipa）
+
+def cmd_upload(args):
+    """纯 Python 跨平台直传 .ipa 到 App Store Connect（可选 --attach 自动等待 VALID 并入内部测试组）。"""
+    ipa_path = (args.ipa or args.target or "").strip()
+    if not ipa_path:
+        msg = "需要指定要上传的 .ipa 文件路径，例如：python tools/ship.py upload MyApp.ipa"
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "error": msg}, ensure_ascii=False, indent=2))
+            return 1
+        bad(msg)
+        return 1
+
+    try:
+        ipa_meta = tf.extract_ipa_info(ipa_path)
+    except Exception as e:
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False, indent=2))
+            return 1
+        bad("读取 IPA 失败", str(e))
+        return 1
+
+    token, _secrets, err = api_token(args)
+    if err:
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "error": err}, ensure_ascii=False, indent=2))
+            return 1
+        bad(err)
+        return 1
+
+    eff_bid = args.bundle_id or ipa_meta["bundleId"]
+    if not getattr(args, "json", False):
+        h("上传 IPA 到 App Store Connect (buildUploads REST API)")
+
+    try:
+        res = tf.upload_ipa(
+            aa,
+            token,
+            ipa_path,
+            bundle_id=eff_bid,
+            quiet=getattr(args, "json", False),
+        )
+    except Exception as e:
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False, indent=2))
+            return 1
+        bad("上传失败", str(e))
+        return 1
+
+    if getattr(args, "attach", False):
+        app = tf.get_app(aa, token, res["bundleId"])
+        if not getattr(args, "json", False):
+            h("分发到内部测试组")
+        gid, gname = tf.ensure_internal_group(aa, token, app["id"])
+        target = tf.wait_for_build(aa, token, app["id"], want=res["buildVersion"])
+        ver = target["attributes"]["version"]
+        tf.ensure_build_attached(aa, token, gid, app["id"], want=ver)
+        tf.ensure_self_in_group(aa, token, gid)
+        tf.ensure_localizations(
+            aa, token, app["id"], target["id"], args.feedback_email,
+            args.cfg.get("testflightDescription"),
+            args.cfg.get("testflightWhatsNew"),
+        )
+        res["attached"] = True
+        res["internalGroup"] = gname
+
+    if getattr(args, "json", False):
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        print()
+        ok(f"IPA 上传完成：{res['appName']} {res['shortVersion']} (build {res['buildVersion']})")
+        if not getattr(args, "attach", False):
+            note("等 Apple 处理完（约 1–3 分钟）后跑 `ship.py status` 或加 `--attach` 自动挂进内部测试组。")
+    return 0
 
 
 # ------------------------------------------------------------------ secrets
 
 def cmd_secrets(args):
-    """把 cert/secrets.txt 写进 GitHub 仓库 secrets。
-
-    用 `gh secret set` 一次性写，免去在网页上一个个复制粘贴——
-    八个值里有三个是几千字符的 base64，手动贴极容易漏字符。
-    """
+    """把 cert/secrets.txt 写进 GitHub 仓库 secrets。"""
     secrets = tf.read_secrets(args.cert_dir or (str(_default_cert_dir()) if _ENV_IOS_DIR else None))
     if not secrets:
         bad("没有 cert/secrets.txt，先跑 `ship.py setup`")
@@ -719,7 +1340,6 @@ def cmd_secrets(args):
     repo = out.strip()
     print(f"\n目标仓库：{repo}\n")
 
-    # secrets.txt 里除注释外全是 KEY=VALUE，直接整份灌进去
     failed = []
     for key, val in secrets.items():
         if args.dry_run:
@@ -744,13 +1364,8 @@ def cmd_secrets(args):
 
 # ------------------------------------------------------------------ rename
 
-# 名字在三个文件里散成 11 处：project.yml 里 7 处、两个 workflow 里 4 处。
-# 手工改必漏，而漏了不会立刻报错——要到 CI 的 archive 阶段才说找不到 scheme。
-#
-# 两个文件用不同的规则：workflow 顶部的 `name:` 是工作流名字，
-# 不是工程名，不能跟着改。
 _PROJECT_YML_RULES = [
-    (r"^(name:\s*)\S+", "name"),                          # 顶层，.xcodeproj 的名字
+    (r"^(name:\s*)\S+", "name"),
     (r"(bundleIdPrefix:\s*)\S+", "prefix"),
     (r"(PRODUCT_BUNDLE_IDENTIFIER:\s*)\S+", "bundle"),
     (r"(CFBundleDisplayName:\s*)\S+", "name"),
@@ -764,10 +1379,7 @@ _WORKFLOW_RULES = [
 
 
 def _rewrite_names(ios_dir, old, new, new_bundle, dry_run=False):
-    """改 project.yml 与两个 workflow 里的名字。
-
-    返回 [(相对路径, [(行号, 旧行, 新行), ...]), ...]。
-    """
+    """改 project.yml 与两个 workflow 里的名字。"""
     ios_dir = Path(ios_dir)
     prefix = ".".join(new_bundle.split(".")[:-1]) or new_bundle
     result = []
@@ -789,7 +1401,6 @@ def _rewrite_names(ios_dir, old, new, new_bundle, dry_run=False):
                     continue
                 val = {"name": new, "bundle": new_bundle, "prefix": prefix}[kind]
                 ln = re.sub(pattern, lambda mm: mm.group(1) + val, ln, count=1)
-            # 剩下的旧名：targets 段、schemes 段、build.targets 里的键
             if old and old != new and old in ln:
                 ln = ln.replace(old, new)
             if ln != before:
@@ -798,6 +1409,7 @@ def _rewrite_names(ios_dir, old, new, new_bundle, dry_run=False):
 
         if not hits:
             continue
+
         result.append((rel, hits))
         if not dry_run:
             path.write_text("\n".join(out) + "\n", encoding="utf-8")
@@ -806,12 +1418,7 @@ def _rewrite_names(ios_dir, old, new, new_bundle, dry_run=False):
 
 
 def cmd_new(args):
-    """从仓库里的 template 建一个新项目：复制 + 改名，一条命令。
-
-    存在的理由：README 原来让用户敲 `cp -r template/. <你的iOS项目>/ios`，
-    而 Windows 的 cmd 里没有 cp，`<...>` 还会被当成重定向符。
-    `new` 只用 Python 标准库，三个平台都能跑。
-    """
+    """从仓库里的 template 建一个新项目：复制 + 改名，一条命令。"""
     _env_tpl = os.environ.get("IOS_SHIP_TEMPLATE_DIR", "").strip()
     tpl = Path(_env_tpl) if _env_tpl else (HERE.parent / "template")
     if not tpl.is_dir():
@@ -850,7 +1457,6 @@ def cmd_new(args):
         return 1
 
     ios.mkdir(parents=True, exist_ok=True)
-    # 不复制 cert（可能藏着别人的凭据）、不复制缓存和上次的配置
     ignore = shutil.ignore_patterns("__pycache__", "cert", "ship.config.json", "*.pyc")
     shutil.copytree(HERE, ios / "tools", ignore=ignore, dirs_exist_ok=True)
     shutil.copytree(tpl, ios, dirs_exist_ok=True)
@@ -877,10 +1483,7 @@ def cmd_new(args):
 
 
 def cmd_rename(args):
-    """把工程名与 Bundle ID 改到所有出现的位置。
-
-    只改配置，不动 App 源码和目录名——源码目录叫 App 还是 Source 都不影响。
-    """
+    """把工程名与 Bundle ID 改到所有出现的位置。"""
     yml = IOS_DIR / "project.yml"
     if not yml.exists():
         bad("当前目录没有 project.yml", str(IOS_DIR))
@@ -935,11 +1538,7 @@ def cmd_rename(args):
 # ------------------------------------------------------------------ release
 
 def cmd_release(args):
-    """发版全流程：+build 号 → 推送 → 触发构建 → 等 → 挂进测试组。
-
-    为什么把「挂测试组」也放进来：上传成功不等于手机能装。
-    以前这一步是手工补的，忘了就是白等一轮。
-    """
+    """发版全流程：+build 号 → 推送 → 触发构建 → 等 → 挂进测试组。"""
     token, secrets, err = api_token(args)
     if err:
         bad(err)
@@ -947,38 +1546,42 @@ def cmd_release(args):
     app = tf.get_app(aa, token, args.bundle_id)
 
     if not args.yes:
-        mv, bv = read_pyproject_version()
-        print(f"\n即将：\n  · build 号 {bv} → {bv + 1 if bv else '?'}")
-        print(f"  · 推送 main，触发 ios.yml")
-        print(f"  · 等构建完成后，把新 build 挂进内部测试组")
+        _mv, bv, ver_src = read_project_version()
+        print(f"\n即将：\n  · build 号 {bv} → {bv + 1 if bv else '?'}（{ver_src or '工程配置'}）")
+        print("  · 推送 main，触发 ios.yml")
+        print("  · 等构建完成后，把新 build 挂进内部测试组")
         print(f"\n{C.Y}上传不可撤销，占掉的 build 号拿不回来。{C.X}")
         if input("继续？[y/N] ").strip().lower() not in ("y", "yes"):
             print("已取消。")
             return 0
 
-    # 1. 版本号
-    old, new = bump_build_number()
+    # 1. 版本号（自动适配 project.yml 或 *.xcodeproj/project.pbxproj / .xcconfig）
+    try:
+        old, new, bumped_files = sc.bump_project_build_number(IOS_DIR)
+    except RuntimeError as e:
+        bad(str(e))
+        return 1
     ok(f"build 号 {old} → {new}")
 
-    # 2. 提交推送
-    # 只提交 project.yml。发版时工作区里常有改了一半的代码，
-    # `git add -A` 会把它一起塞进 release 提交推上去，事后很难拆开。
-    st_yml = subprocess.run(["git", "status", "--porcelain", "project.yml"],
+    # 2. 只提交本次被递增了版本号的配置文件，绝不把工作区未完成的其他代码一起塞进去
+    st_ver = subprocess.run(["git", "status", "--porcelain", "--"] + bumped_files,
                             capture_output=True, text=True, errors="replace", cwd=str(IOS_DIR))
-    if st_yml.stdout.strip():
-        subprocess.run(["git", "add", "project.yml"], cwd=str(IOS_DIR))
+    if st_ver.stdout.strip():
+        subprocess.run(["git", "add", "--"] + bumped_files, cwd=str(IOS_DIR))
         subprocess.run(["git", "commit", "-m", f"release: build {new}"], cwd=str(IOS_DIR))
-        ok("已提交 project.yml")
+        ok(f"已提交 {', '.join(bumped_files)}")
     else:
-        note("project.yml 没有改动，直接推送当前 HEAD")
+        note(f"{', '.join(bumped_files)} 没有改动，直接推送当前 HEAD")
 
     st_all = subprocess.run(["git", "status", "--porcelain"],
                             capture_output=True, text=True, errors="replace", cwd=str(IOS_DIR))
-    others = [x for x in st_all.stdout.splitlines()
-              if x.strip() and "project.yml" not in x]
+    others = [
+        x for x in st_all.stdout.splitlines()
+        if x.strip() and not any(bf in x for bf in bumped_files)
+    ]
     if others:
         warn(f"工作区还有 {len(others)} 个文件没提交",
-             "本次只提交 project.yml，这些留在工作区，不影响构建")
+             f"本次只提交 {', '.join(bumped_files)}，这些留在工作区，不影响构建")
 
     r = subprocess.run(["git", "push", "origin", "HEAD"], capture_output=True,
                        text=True, errors="replace", cwd=str(IOS_DIR))
@@ -994,7 +1597,6 @@ def cmd_release(args):
         return 1
     ok("流水线已触发")
 
-    # 等 run 出现在列表里（刚触发时还没编号，通常 3–10 秒）
     run_id = None
     for _ in range(20):
         time.sleep(3)
@@ -1010,7 +1612,7 @@ def cmd_release(args):
         warn("没拿到 run id，去网页看进度", "Actions → iOS 构建并上传 TestFlight")
         return 1
 
-    # 4. 等结果：交给 gh 自己盯，--exit-status 把结论变成退出码
+    # 4. 等结果：交给 gh 自己盯
     note(f"run {run_id}，约 4 分钟")
     print()
     wr = subprocess.run(["gh", "run", "watch", str(run_id), "--exit-status", "--interval", "15"],
@@ -1022,8 +1624,6 @@ def cmd_release(args):
     ok("构建并上传成功")
 
     # 5. 挂进内部测试组
-    # upload 用的是 skip_waiting_for_build_processing，workflow 成功的那一刻
-    # Apple 那边往往还在处理。先等到 VALID 再挂，否则会把成功报成失败。
     print()
     h("分发")
     gid, gname = tf.ensure_internal_group(aa, token, app["id"])
@@ -1042,9 +1642,6 @@ def cmd_release(args):
 
 # ------------------------------------------------------------------ 依赖
 
-# 真依赖清单。写在这里而不是散在文档里，因为文档会过期、这个不会。
-#   cryptography —— CSR 生成、ES256 签 JWT。setup / doctor / status / release 要用。
-#   pillow       —— 只有 make-icon.py 画图要用，可选。
 DEPS = [
     ("cryptography", "import cryptography", True,
      "证书申请与 API 鉴权（CSR / ES256 JWT）"),
@@ -1062,7 +1659,7 @@ def check_dep(import_stmt):
 
 
 def cmd_deps(args):
-    """检查并安装依赖。装的时候用当前这个 Python 的 -m pip，保证装进同一个环境。"""
+    """检查并安装依赖。"""
     print()
     missing = []
     for name, stmt, required, why in DEPS:
@@ -1085,7 +1682,6 @@ def cmd_deps(args):
         print(f"  要装的话：{sys.executable} -m pip install pillow")
         return 0
 
-    pkgs = " ".join(to_install)
     cmd = [sys.executable, "-m", "pip", "install"] + to_install
     print(f"{C.D}将执行：{' '.join(cmd)}{C.X}")
 
@@ -1109,7 +1705,6 @@ def cmd_deps(args):
         note(f"可以先试 {sys.executable} -m ensurepip --upgrade")
         return 1
 
-    # 装完立刻复验，别让「pip 说成功但其实装到别的解释器去了」蒙混过关
     print()
     still = [name for name, stmt, _req, _why in DEPS
              if name in to_install and not check_dep(stmt)]
@@ -1123,15 +1718,13 @@ def cmd_deps(args):
 
 # ------------------------------------------------------------------ logs
 
-# 上传能失败的报错就那么几种，但它们在日志里淹没在几百行编译输出中间。
-# 命中这里就把含义和修法直接标出来，剩下的让用户自己翻。
 LOG_HINTS = [
     ("CFBundleIconName",
-     "asset catalog 没编进包：project.yml 要有 ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon"),
+     "asset catalog 没编进包：工程里要有 ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon"),
     ("90713", "同上，最终原因是 Info.plist 里没有 CFBundleIconName"),
-    ("90022", "缺 120×120 图标，或者图标带 alpha 通道（png 必须不透明）"),
+    ("90022", "缺 1024×1024 / 120×120 图标，或者图标带 alpha 透明通道（png 必须不透明）"),
     ("MAC verification failed",
-     "p12 的加密算法 macOS 不认，得用 3DES + SHA1（docs/pitfalls.md 第 9 条）"),
+     "p12 的加密算法 macOS 不认，得用 3DES + SHA1（docs/pitfalls.md 第 1 条）"),
     ("bundle version must be higher",
      "build 号撞了：CURRENT_PROJECT_VERSION 要大于线上已有的最新号"),
     ("No profiles for", "描述文件没匹配上这个 Bundle ID，重跑 `ship.py setup`"),
@@ -1144,11 +1737,7 @@ LOG_HINTS = [
 
 
 def _strip_ansi(s):
-    """去掉 ANSI 颜色码。
-
-    altool 的输出自带颜色，gh 原样透传。要处理两种形态：
-    真实的 ESC 字节，以及被某些工具写成字面 `^[[31m` 的转义序列。
-    """
+    """去掉 ANSI 颜色码（含真实 ESC 字节与字面 ^[ 转义序列）。"""
     s = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", s)
     s = re.sub(r"\^\[\[[0-9;?]*[ -/]*[@-~]", "", s)
     return s
@@ -1161,12 +1750,7 @@ def _strip_ts(rest):
 
 
 def _parse_run_log(text):
-    """切成 [(job, step, 内容)]。
-
-    gh 的行格式是 `job \\t step \\t 时间戳 内容`。以前直接把 --log-failed
-    的原始输出丢给人看，一屏里 200 行都是 build / 上传到 TestFlight 这样的前缀。
-    只有颜色码没有内容的行（altool 每段的收尾）直接丢掉。
-    """
+    """切成 [(job, step, 内容)]。"""
     rows = []
     for line in text.splitlines():
         if not line.strip():
@@ -1186,12 +1770,8 @@ def _parse_run_log(text):
 
 
 def cmd_logs(args):
-    """把一次失败的日志从几百行里挑出有用的部分。
-
-    release 失败时只打一行 `gh run view <id> --log-failed` 让用户自己去跑，
-    跑出来的原始输出在 cmd 里根本读不了：每行都带 job / step / 时间戳前缀，
-    真正的报错夹在中间。这条命令做的事就是把它压到能读的密度。
-    """
+    """把一次失败的日志从几百行里挑出有用的部分（支持 --json 结构化输出）。"""
+    as_json = getattr(args, "json", False)
     want_run = (args.run_id or "").strip()
     runs = []
 
@@ -1199,16 +1779,26 @@ def cmd_logs(args):
         rc, out, err = gh("run", "list", "--workflow=ios.yml", "--limit", "10",
                           "--json", "databaseId,conclusion,status,createdAt")
         if rc == 127:
+            if as_json:
+                print(json.dumps({"ok": False, "error": "没装 gh CLI"}, ensure_ascii=False, indent=2))
+                return 1
             bad("没装 gh CLI", "从 https://cli.github.com 装一个，然后 gh auth login")
             return 1
         if rc != 0:
-            bad("读不到流水线列表", (err or out).strip()[:200])
+            err_txt = (err or out).strip()[:200]
+            if as_json:
+                print(json.dumps({"ok": False, "error": f"读不到流水线列表：{err_txt}"}, ensure_ascii=False, indent=2))
+                return 1
+            bad("读不到流水线列表", err_txt)
             return 1
         try:
             runs = json.loads(out or "[]")
         except Exception:
             runs = []
         if not runs:
+            if as_json:
+                print(json.dumps({"ok": True, "runId": None, "conclusion": None, "totalLines": 0, "hits": [], "lines": []}, ensure_ascii=False, indent=2))
+                return 0
             note("还没有 ios.yml 的运行记录。第一次发版跑 `ship.py release`。")
             return 0
         failed = [r for r in runs if r.get("conclusion") == "failure"]
@@ -1219,10 +1809,13 @@ def cmd_logs(args):
         run_id = want_run
         conclusion = "?"
 
-    h(f"流水线 {run_id}（{conclusion}）")
+    if not as_json:
+        h(f"流水线 {run_id}（{conclusion}）")
 
-    # 最近一次成功时别装作用力翻日志，直接说清楚
     if conclusion == "success" and not args.all:
+        if as_json:
+            print(json.dumps({"ok": True, "runId": run_id, "conclusion": conclusion, "totalLines": 0, "hits": [], "lines": []}, ensure_ascii=False, indent=2))
+            return 0
         ok("这次是成功的，没有失败日志")
         note("想看完整输出加 --all；指定某一次用 --run <id>")
         return 0
@@ -1232,18 +1825,22 @@ def cmd_logs(args):
     else:
         rc, out, err = gh("run", "view", run_id, "--log-failed")
     if rc != 0:
-        bad(f"取不到日志（gh 返回 {rc}）", (err or out).strip()[:200])
+        err_txt = (err or out).strip()[:200]
+        if as_json:
+            print(json.dumps({"ok": False, "runId": run_id, "error": f"取不到日志（gh 返回 {rc}）：{err_txt}"}, ensure_ascii=False, indent=2))
+            return 1
+        bad(f"取不到日志（gh 返回 {rc}）", err_txt)
         note("运行还没结束的话，用 `gh run watch <id>` 盯着，结束后再跑这条")
         return 1
 
     rows = _parse_run_log(out)
     if not rows:
+        if as_json:
+            print(json.dumps({"ok": True, "runId": run_id, "conclusion": conclusion, "totalLines": 0, "hits": [], "lines": []}, ensure_ascii=False, indent=2))
+            return 0
         note("这次运行没有输出。")
         return 0
 
-    # 命中已知报错，并且记下它周围的行走范围。
-    # 只截末尾 N 行是不够的：fastlane 失败后会打一个 summary 表，
-    # 把真正的 altool 报错顶到几十行之前，正好被截掉。
     hits = []
     hit_span = []
     seen_hint = set()
@@ -1261,13 +1858,6 @@ def cmd_logs(args):
                         hit_span.append(k)
                 break
 
-    if hits:
-        print()
-        for sig, hint, step in hits:
-            print(f"  {C.Y}>>{C.X} 命中 {C.B}{sig}{C.X}：{hint}")
-            if step:
-                print(f"     {C.D}在步骤「{step}」{C.X}")
-
     if hit_span:
         hit_span.sort()
         if len(hit_span) > 80:
@@ -1280,8 +1870,31 @@ def cmd_logs(args):
         show_idx = list(range(total - len(rows[-tail_n:]), total)) if tail_n else []
         shown = rows[-tail_n:]
 
-    # 一次失败通常全落在同一个步骤里。每行都顶着「上传到 TestFlight」
-    # 除了占宽度没有信息量，改成标题里说一次。
+    if as_json:
+        payload = {
+            "ok": True,
+            "runId": run_id,
+            "conclusion": conclusion,
+            "totalLines": len(rows),
+            "hits": [
+                {"signature": sig, "hint": hint, "step": step}
+                for sig, hint, step in hits
+            ],
+            "lines": [
+                {"index": show_idx[i], "job": job, "step": step, "text": text}
+                for i, (job, step, text) in enumerate(shown)
+            ],
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+
+    if hits:
+        print()
+        for sig, hint, step in hits:
+            print(f"  {C.Y}>>{C.X} 命中 {C.B}{sig}{C.X}：{hint}")
+            if step:
+                print(f"     {C.D}在步骤「{step}」{C.X}")
+
     steps = {step for _j, step, _t in shown if step}
     single_step = steps.pop() if len(steps) == 1 else ""
 
@@ -1318,20 +1931,23 @@ def main():
         epilog="""示例：
   ship.py rename --app-name PhotoHelper --bundle-id com.you.photohelper
   ship.py doctor
-  ship.py setup --bundle-id com.example.myapp
+  ship.py doctor --json
+  ship.py setup --derive-key
   ship.py setup --reuse-cert ../old/cert
+  ship.py cert-export --out ./cert-bundle
   ship.py secrets
+  ship.py upload ./MyApp.ipa --attach
   ship.py release
 """,
     )
     ap.add_argument("action",
-                    choices=["new", "doctor", "setup", "secrets", "release", "status",
-                             "init", "deps", "rename", "logs"],
+                    choices=["new", "doctor", "setup", "cert-export", "secrets",
+                             "upload", "release", "status", "init", "deps", "rename", "logs"],
                     help="要做什么")
     ap.add_argument("target", nargs="?", default="",
-                    help="new 的目标目录名，例如 PhotoHelper")
+                    help="new 的目标目录名 / upload 的 .ipa 路径 / cert-export 的导出目录")
     ap.add_argument("--app-name", default="", help="工程名（rename / new 用，字母数字下划线）")
-    ap.add_argument("--bundle-id", default="", help="不填就从 project.yml / ship.config.json 推断")
+    ap.add_argument("--bundle-id", default="", help="不填就从 project.yml / *.xcodeproj / ship.config.json 推断")
     ap.add_argument("--profile", default="", help="描述文件名，默认 <scheme> AppStore")
     ap.add_argument("--p8", default="")
     ap.add_argument("--key-id", default="")
@@ -1340,9 +1956,19 @@ def main():
                     help="证书材料目录（含 secrets.txt / distribution.*），默认 tools/cert")
     ap.add_argument("--reuse-cert", default="", metavar="DIR",
                     help="复用已有证书目录（含 distribution.key / distribution.cer）")
-    ap.add_argument("--force", action="store_true", help="setup 时强制重新生成")
-    ap.add_argument("--yes", "-y", action="store_true", help="release 时跳过确认")
-    ap.add_argument("--dry-run", action="store_true", help="secrets / deps 时只打印不执行")
+    ap.add_argument("--derive-key", action="store_true",
+                    help="setup 时从 .p8 通过 HMAC-DRBG(SHA-256) 确定性派生 RSA-2048 私钥并自动匹配线上证书")
+    ap.add_argument("--out", dest="export_out", default="", metavar="DIR",
+                    help="cert-export 时的输出目录（默认 ./cert-export）")
+    ap.add_argument("--ipa", default="", metavar="FILE",
+                    help="upload 时的 .ipa 文件路径（也可直接作为位置参数传入）")
+    ap.add_argument("--attach", action="store_true",
+                    help="upload 完成后自动等待 VALID 并挂入内部测试组")
+    ap.add_argument("--json", action="store_true",
+                    help="doctor / status / logs / cert-export / upload 输出结构化 JSON")
+    ap.add_argument("--force", action="store_true", help="setup / init / new 时强制重新生成或覆盖")
+    ap.add_argument("--yes", "-y", action="store_true", help="release / deps 时跳过确认")
+    ap.add_argument("--dry-run", action="store_true", help="secrets / deps / rename 时只打印不执行")
     ap.add_argument("--install-optional", action="store_true",
                     help="deps 时连可选的 Pillow 一起装")
     ap.add_argument("--feedback-email", default="",
@@ -1369,7 +1995,7 @@ def main():
     if args.action == "logs":
         return cmd_logs(args)
 
-    # ---------- init：只生成样板配置，不动任何东西
+    # ---------- init：生成样板配置（同时支持 project.yml 与 *.xcodeproj）
     if args.action == "init":
         target = IOS_DIR / "ship.config.json"
         if target.exists() and not args.force:
@@ -1378,48 +2004,78 @@ def main():
         _, filled = sc.write_example(target, IOS_DIR)
         ok(f"已生成 {target}")
         if filled:
-            note(f"已从 project.yml 自动填好：{', '.join(filled)}")
+            src_hint = "project.yml" if (IOS_DIR / "project.yml").exists() else "*.xcodeproj"
+            note(f"已从 {src_hint} 自动填好：{', '.join(filled)}")
         note("其余字段可留空：teamId 从 secrets.txt 兜底，TestFlight 文案有通用默认值")
         note("改完跑 `ship.py doctor` 看还缺什么")
         return 0
 
-    # doctor / release 要读 project.yml（版本号、图标）和 git 仓库。
-    # 如果这个脚本被直接放在别处跑（比如刚从 skill 里复制出来），
-    # 报「找不到 project.yml」比抛一堆 FileNotFoundError 好懂得多。
-    # status 只查 API，不依赖本地工程，所以不拦。
-    if args.action in ("doctor", "release", "rename"):
+    # rename 专门改模板生成的 project.yml + workflow
+    if args.action == "rename":
         if not (IOS_DIR / "project.yml").exists():
-            print(f"\n{C.R}这个脚本得放在 iOS 项目的 tools/ 目录下。{C.X}\n")
+            print(f"\n{C.R}rename 需要当前目录下有 project.yml。{C.X}\n")
             print(f"  当前位置：{HERE}")
             print(f"  期望有：  {IOS_DIR / 'project.yml'}")
+            return 1
+
+    # doctor / release 支持 project.yml、现成 *.xcodeproj（含 ios/、app/ios/App/ 等）或 ship.config.json
+    if args.action in ("doctor", "release"):
+        if not _has_ios_project(IOS_DIR):
+            if args.action == "doctor" and args.json:
+                print(json.dumps({
+                    "ok": False,
+                    "exitCode": 1,
+                    "blockers": [{
+                        "group": 0,
+                        "message": f"未找到 iOS 工程文件（期望有 {IOS_DIR / 'project.yml'} 或 *.xcodeproj）",
+                        "detail": str(IOS_DIR),
+                        "fix": "把 tools/ 放进含 project.yml 或 *.xcodeproj 的工程目录下运行，或先跑 `ship.py init`",
+                    }],
+                    "warnings": [],
+                    "checks": [],
+                }, ensure_ascii=False, indent=2))
+                return 1
+            print(f"\n{C.R}这个脚本得放在 iOS 项目的 tools/ 目录下（或在工程目录调用 ios-ship）。{C.X}\n")
+            print(f"  当前位置：{HERE}")
+            print(f"  期望有：  {IOS_DIR / 'project.yml'}（或现成 *.xcodeproj）")
             print()
             print("  正确用法是把 tools/ 整个复制进项目：")
             print("    <你的iOS项目>/")
-            print("      project.yml")
+            print("      project.yml（或 *.xcodeproj / ios/Runner.xcodeproj / app/ios/App/App.xcodeproj）")
             print("      .github/workflows/ios.yml")
             print("      tools/          ← 这些脚本放这儿")
             print()
-            print(f"  只是想配置证书的话，`setup` 和 `secrets` 不需要 project.yml，可以直接跑。")
+            print("  只是想配置证书或直传 IPA 的话，`setup`、`secrets`、`upload` 不需要工程文件，可以直接跑。")
             return 1
 
-    # ---------- 统一加载配置：命令行 > ship.config.json > project.yml 推断
+    # ---------- 统一加载配置：命令行 > ship.config.json > project.yml > *.xcodeproj 推断
     cfg = sc.load(IOS_DIR, {"bundleId": args.bundle_id, "profileName": args.profile})
 
-    # 每个命令真正需要什么，就只校验什么。
-    #   doctor / release / status 要认工程：bundleId + scheme 都得有
-    #   setup 只要能建 Bundle ID 就行，scheme 只是用来生成描述文件名，
-    #         没有 project.yml 时用 --profile 或者让 apple-auto 自己推
-    #   secrets 只读 secrets.txt，什么配置都不需要
-    # 之前一律按 doctor 的标准拦，导致空目录里 `setup` 报「缺 scheme」，
-    # 和「setup 不需要 project.yml」的说法自相矛盾。
     if args.action in ("doctor", "release", "status"):
         missing = sc.validate(cfg)
     elif args.action == "setup":
         missing = [] if cfg.get("bundleId") else ["bundleId"]
     else:
+        # secrets / cert-export / upload 都不强制要求本地工程配置（upload 直接从 .ipa 内读 Bundle ID）
         missing = []
 
     if missing:
+        if args.json:
+            print(json.dumps({
+                "ok": False,
+                "exitCode": 1,
+                "error": f"缺关键配置：{', '.join(missing)}",
+                "missing": missing,
+                "blockers": [{
+                    "group": 0,
+                    "message": f"缺关键配置：{', '.join(missing)}",
+                    "detail": sc.describe(cfg),
+                    "fix": "跑 `ship.py init` 生成 ship.config.json，或传 --bundle-id com.example.myapp",
+                }],
+                "warnings": [],
+                "checks": [],
+            }, ensure_ascii=False, indent=2))
+            return 1
         print(f"\n{C.R}缺关键配置：{', '.join(missing)}{C.X}\n")
         print("  两种补法：")
         print("    1. 跑 `ship.py init` 生成 ship.config.json，把值填上")
@@ -1428,20 +2084,23 @@ def main():
         print(f"  当前的推断结果：{sc.describe(cfg)}")
         return 1
 
-    # 回填，后面所有函数直接用
     args.bundle_id = cfg.get("bundleId") or ""
     args.profile = cfg.get("profileName") or ""
     args.cfg = cfg
     args.feedback_email = (args.feedback_email or cfg.get("feedbackEmail")
                            or "noreply@example.com")
 
-    # setup / release / status 都要签 JWT（生成 CSR、调 API）。
-    # 缺包时 make_jwt 抛的是 ModuleNotFoundError 加一长串堆栈，
-    # 用户看到的第一行是 "No module named 'cryptography'"，看不出接下来该干什么。
-    if args.action in ("setup", "release", "status") and not check_dep("import cryptography"):
+    if args.action in ("setup", "release", "status", "upload") and not check_dep("import cryptography"):
+        if args.json:
+            print(json.dumps({
+                "ok": False,
+                "exitCode": 1,
+                "error": "缺 python 包 cryptography（请先运行 `python tools/ship.py deps`）",
+            }, ensure_ascii=False, indent=2))
+            return 1
         print(f"\n{C.R}缺 python 包 cryptography{C.X}\n")
         print("  跑 `python tools/ship.py deps` 装上。")
-        print("  它负责生成 CSR 和签 ES256 JWT，这三条命令都要用。")
+        print("  它负责生成 CSR 和签 ES256 JWT，这几条命令都要用。")
         return 1
 
     if args.action == "doctor":
@@ -1450,16 +2109,23 @@ def main():
         return cmd_rename(args)
     if args.action == "setup":
         return cmd_setup(args)
+    if args.action == "cert-export":
+        return cmd_cert_export(args)
     if args.action == "secrets":
         return cmd_secrets(args)
+    if args.action == "upload":
+        return cmd_upload(args)
     if args.action == "release":
         return cmd_release(args)
     if args.action == "status":
         token, _, err = api_token(args)
         if err:
+            if args.json:
+                print(json.dumps({"ok": False, "error": err}, ensure_ascii=False, indent=2))
+                return 1
             bad(err)
             return 1
-        tf.cmd_status(aa, token, tf.get_app(aa, token, args.bundle_id))
+        tf.cmd_status(aa, token, tf.get_app(aa, token, args.bundle_id), as_json=args.json)
         return 0
     return 0
 

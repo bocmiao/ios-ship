@@ -1,86 +1,69 @@
 ---
 name: ios-ship
-description: Ship iOS apps to TestFlight from Windows or Linux without a Mac using App Store Connect API + GitHub Actions (`ship.py` / `ios-ship`). Use whenever checking iOS signing readiness, generating certificates/profiles, syncing GitHub Actions secrets, diagnosing failed iOS build logs, or checking TestFlight build status on non-macOS hosts.
+description: Ship iOS apps to TestFlight from Windows or Linux without a Mac using App Store Connect API + GitHub Actions (`ship.py` / `ios-ship` v0.3.0). Supports both XcodeGen (`project.yml`) and native `.xcodeproj` / Capacitor / Flutter projects, multi-target extensions, deterministic `--derive-key` signing, CMS `.mobileprovision` entitlement audits, pure-Python `.ipa` uploads (`buildUploads`), `cert-export`, and `--json` agent output.
 ---
 
 # ios-ship — AI Agent Playbook (No-Mac iOS Signing & TestFlight Toolchain)
 
-`ios-ship` lets developers and AI coding agents (Claude Code, Cursor, Antigravity, Codex) manage Apple Distribution certificates, provisioning profiles, GitHub Actions secrets, and TestFlight internal group distribution directly from **Windows or Linux** using only Python 3.9+ (`cryptography`), `git`, and `gh`.
+`ios-ship` (`v0.3.0`) lets developers and AI coding agents (Claude Code, Cursor, Antigravity, Codex) manage Apple Distribution certificates, multi-target provisioning profiles, entitlement audits, GitHub Actions secrets, cross-platform `.ipa` uploads, and TestFlight internal group distribution directly from **Windows or Linux** using only Python 3.9+ (`cryptography`), `git`, and `gh`.
 
 ## 1. Hard Rules for AI Agents (Zero Hallucination Policy)
 
 1. **NEVER invoke macOS-only tools locally on Windows or Linux**:
    - Do **not** run `xcodebuild`, `xcrun`, `altool`, `security`, `codesign`, `xcodegen`, or `fastlane` locally on a non-macOS host.
-   - Local machines handle **CSR generation, ES256 JWT signing, App Store Connect REST API calls, and GitHub Secrets**. Compilation and IPA signing happen exclusively on GitHub Actions `macos-latest` runners.
-2. **NEVER trigger `release` or upload to TestFlight without explicit user approval**:
-   - Every App Store Connect upload permanently consumes a `CURRENT_PROJECT_VERSION` build number and burns macOS CI minutes.
-   - Always stop after `doctor` / `secrets` unless the user explicitly asks to publish/upload a TestFlight build.
-3. **ALWAYS reuse existing Distribution certificates (`--reuse-cert`)**:
-   - Apple restricts each Developer Team to **at most 2 Apple Distribution certificates** across all apps, and one certificate can sign unlimited apps.
-   - Before running `setup`, check if another project on disk already has `tools/cert/distribution.key` + `distribution.cer`. If so, pass `--reuse-cert <existing_cert_dir>` so you never exhaust the team's 2-certificate quota.
-4. **NEVER print or commit secret contents**:
-   - Never print `secrets.txt`, `.p8`, `.p12`, `.key`, or base64 secret values into chat logs.
+   - Local machines handle **RSA-2048 CSR generation (or deterministic `--derive-key`), ES256 JWT signing, App Store Connect REST API calls (including pure-Python `.ipa` `buildUploads`), CMS `.mobileprovision` entitlement parsing (`plistlib`), PNG icon `IHDR`/`tRNS` alpha prechecks, and GitHub Secrets**. Compilation and Xcode archiving happen on GitHub Actions `macos-latest` runners.
+2. **NEVER trigger `release` or `upload` to TestFlight without explicit user approval**:
+   - Every App Store Connect upload permanently consumes a `CURRENT_PROJECT_VERSION` build number and/or burns macOS CI minutes.
+   - Always stop after `doctor` / `secrets` unless the user explicitly asks to publish or upload a TestFlight build.
+3. **ALWAYS reuse existing Distribution certificates (`--reuse-cert` or `--derive-key`)**:
+   - Apple restricts each Developer Team to **2–3 Apple Distribution certificates** across all apps, and one certificate can sign unlimited apps and extensions.
+   - Pass `--derive-key` (deterministically derives a fixed RSA-2048 key from the `.p8` EC key via `HMAC-DRBG(SHA-256)` and automatically matches/reuses the existing certificate on Apple's servers) **or** pass `--reuse-cert <existing_cert_dir>`.
+4. **PREFER `--json` when parsing `doctor`, `status`, `logs`, `cert-export`, or `upload` programmatically**:
+   - `ios-ship doctor --json`, `ios-ship status --json`, and `ios-ship logs --json` emit clean, ANSI-free JSON schemas for zero-hallucination decision making.
+5. **NEVER print or commit secret contents**:
+   - Never print `secrets.txt`, `.p8`, `.p12`, `.key`, `p12-password.txt`, or base64 secret values into chat logs.
    - Always run `doctor` to verify sensitive files are excluded from `git ls-files`.
 
-## 2. How to Invoke `ios-ship`
+## 2. Supported Project Structures (Zero XcodeGen Lock-in)
 
-Depending on how the repository is set up, invoke via either:
+`ios-ship` natively auto-detects **both** XcodeGen and existing `.xcodeproj` projects:
 
-- **Vendored in project (`tools/ship.py`)**:
-  ```bash
-  python tools/ship.py <subcommand> [options]
-  ```
-  *(On Windows `cmd.exe` or PowerShell where `python` may point to the Microsoft Store stub, run `tools\ship.cmd <subcommand>` or locate real CPython / `uv` first.)*
-- **Installed globally via `pipx install .` / `pip install .`**:
-  ```bash
-  ios-ship <subcommand> [options]
-  ```
+- **XcodeGen**: `project.yml` in current directory or `ios/project.yml`
+- **Native Xcode**: `*.xcodeproj/project.pbxproj` (+ `.xcconfig`, `xcshareddata/xcschemes/*.xcscheme`, `.entitlements`)
+- **Capacitor**: `ios/App/App.xcodeproj` or `app/ios/App/App.xcodeproj`
+- **Flutter / React Native**: `ios/Runner.xcodeproj` (+ `Flutter/Generated.xcconfig`) or `ios/*.xcodeproj`
+
+Do **not** rewrite an existing `.xcodeproj` / Capacitor / Flutter project into `project.yml` — `init`, `doctor`, `setup`, and `release` read and bump `project.pbxproj` (or `.xcconfig`) directly!
 
 ## 3. Command Reference & Standard Workflow
 
-Run commands from the directory containing `project.yml` (or pass `--project-dir <dir>` to `ios-ship`):
+Invoke via `python tools/ship.py <subcommand>` (or `tools\ship.cmd <subcommand>` on Windows, or `ios-ship <subcommand>` when installed via `pipx`/`pip`):
 
 | Step | Command | Side Effects | Purpose |
 |---|---|---|---|
 | 1 | `python tools/ship.py deps` | Installs `cryptography` (prompts unless `--yes`) | Verify Python dependencies (`--dry-run` for read-only check). |
-| 2 | `python tools/ship.py init` | Writes `ship.config.json` | Infer `bundleId`, `scheme`, `xcodeDir`, `profileName`, and `extensions` from `project.yml`. |
-| 3 | `python tools/ship.py doctor` | **Read-only** | 7-stage preflight check: local cert files, git secret leak scan, version/icon check, extension targets, ASC JWT auth, Bundle IDs, App record, certs, profiles, builds, and GitHub secrets. |
-| 4 | `python tools/ship.py setup --reuse-cert <old_cert_dir>` | Calls ASC API & writes `tools/cert/` | Reuse existing team Distribution cert (or omit `--reuse-cert` only on the very first app), register Bundle ID, download `.mobileprovision`, and write `secrets.txt`. |
-| 5 | `python tools/ship.py secrets` | Calls `gh secret set` | Push all 8 signing & ASC API secrets from `secrets.txt` to GitHub Actions (`--dry-run` to preview key names & lengths). |
-| 6 | `python tools/ship.py status` | **Read-only** (ASC API) | Fast check of latest TestFlight builds (`PROCESSING` / `VALID`), internal beta group attachment, and testers. |
-| 7 | `python tools/ship.py logs` | **Read-only** (`gh run view`) | Fetch and condense the latest failed `ios.yml` workflow log, strip timestamps/ANSI noise, and highlight actionable fix hints. |
-| 8 | `python tools/ship.py release` | **Irreversible build bump + upload** | *(Requires explicit user confirmation)* Bumps `CURRENT_PROJECT_VERSION`, pushes `project.yml`, dispatches `ios.yml`, waits for `VALID`, and attaches to internal TestFlight group. |
+| 2 | `python tools/ship.py init` | Writes `ship.config.json` | Infer `bundleId`, `scheme`, `xcodeDir`, `appName`, `teamId`, `appGroups`, `icloudContainers`, and `extensions` from `project.yml` or `*.xcodeproj`. |
+| 3 | `python tools/ship.py doctor --json` | **Read-only** | 7-stage preflight: `.p8`/cert files, git secret leak scan, version check, **PNG 1024×1024 & alpha/tRNS check (`ITMS-90022`)**, **CMS `.mobileprovision` App Groups / iCloud audit**, ASC JWT auth, Bundle IDs, App record, cert quota, profiles, builds, and GitHub secrets. |
+| 4 | `python tools/ship.py setup --derive-key` | Calls ASC API & writes `tools/cert/` | Derive deterministic RSA-2048 key from `.p8` (or use `--reuse-cert <dir>`), reuse/issue team Distribution cert, register main **and all extension** Bundle IDs, download all `.mobileprovision` files, audit embedded CMS entitlements, and write `secrets.txt` (+ `IOS_EXTRA_PROFILES_JSON` for multi-target apps). |
+| 5 | `python tools/ship.py cert-export --out ./cert-bundle` | Writes clean `.p12` + `.mobileprovision` bundle | Export clean `.p12`, `.mobileprovision` files, `p12-password.txt`, and SHA-1/MD5 fingerprints (`cert-summary.json`) for uni-app / HBuilderX / Flutter / `rcodesign`. |
+| 6 | `python tools/ship.py secrets` | Calls `gh secret set` | Push all signing & ASC API secrets (8 keys for single-target, + `IOS_EXTRA_PROFILES_JSON` for multi-target) to GitHub Actions (`--dry-run` to preview). |
+| 7 | `python tools/ship.py upload <file.ipa> [--attach]` | **Uploads IPA via ASC REST `buildUploads`** | *(Requires user approval)* Pure-Python chunked upload of any signed `.ipa` from Windows/Linux/macOS without Xcode or Fastlane; `--attach` waits for `VALID` and attaches to internal TestFlight group. |
+| 8 | `python tools/ship.py status --json` | **Read-only** (ASC API) | Check latest TestFlight builds (`PROCESSING` / `VALID`), internal beta group attachment, and testers. |
+| 9 | `python tools/ship.py logs --json` | **Read-only** (`gh run view`) | Fetch and condense the latest failed `ios.yml` workflow log and match actionable error hints. |
+| 10 | `python tools/ship.py release` | **Irreversible build bump + CI upload** | *(Requires user approval)* Bumps `CURRENT_PROJECT_VERSION` in `project.yml` or `project.pbxproj`, pushes only the version file, dispatches `ios.yml`, waits for `VALID`, and attaches to internal TestFlight group. |
 
-For bootstrapping a brand-new minimal SwiftUI project from `ios-ship`:
-```bash
-python ios-ship/tools/ship.py new MyApp --bundle-id com.example.myapp
-```
-For renaming an existing template-based project across `project.yml` and workflows:
-```bash
-python tools/ship.py rename --app-name MyApp --bundle-id com.example.myapp
-```
+## 4. Multi-Target Apps & Entitlement Verification (`WidgetKit`, `ShareExtension`, `WatchApp2`)
 
-## 4. Multi-Target Apps (`app-extension`, WidgetKit, ShareExtension & App Groups)
-
-When `project.yml` defines secondary `type: app-extension` targets (e.g., WidgetKit widgets, Live Activities, Share Extensions):
-
-1. `ship.py init` automatically detects every `app-extension` target, its `PRODUCT_BUNDLE_IDENTIFIER`, and any `com.apple.security.application-groups` entitlements (inline in `project.yml` or in referenced `.entitlements` plist files), recording them under `"extensions"` in `ship.config.json`.
-2. **Bundle ID Prefix Rule**: Every embedded extension's Bundle ID **must** be prefixed with `<main_app_bundle_id>.` (for example, main app `com.example.demo` → widget `com.example.demo.widgets`). `ship.py doctor` enforces this check offline.
-3. **Per-Target Provisioning Profiles**: Xcode manual signing (`method: app-store-connect`) requires a separate `IOS_APP_STORE` provisioning profile for **each** `app-extension` target in addition to the main app profile, and `ExportOptions.plist` must map every target's Bundle ID to its corresponding profile name.
-4. **Provisioning Extension Profiles without Burning Cert Quota**: Always generate extension profiles with `--reuse-cert`:
-   ```bash
-   python tools/apple-auto.py --bundle-id com.example.demo.widgets --profile "DemoWidget AppStore" --reuse-cert tools/cert --out tools/cert-widget
-   ```
+1. `shipconfig.py` automatically detects secondary `app-extension` and `watchapp2` targets from either `project.yml` or `*.xcodeproj/project.pbxproj`, along with `com.apple.security.application-groups` and `com.apple.developer.icloud-container-identifiers` from `.entitlements`.
+2. **Automatic Multi-Target Provisioning**: Running `python tools/ship.py setup` automatically loops over `cfg["extensions"]`, registering every extension Bundle ID and creating its `IOS_APP_STORE` profile bound to the same `cert_id`, saving profiles to `cert/profiles/<bundleId>.mobileprovision`, and appending `IOS_EXTRA_PROFILES_JSON` to `secrets.txt`.
+3. **Offline CMS Entitlement Audit**: Both `setup` and `doctor` parse the XML plist embedded inside `.mobileprovision` via stdlib `plistlib` and flag any missing App Group or iCloud container before CI runs.
+4. **Modern `ios.yml` Workflow**: Automatically imports Apple WWDR G3–G6 intermediate certificates, installs profiles as `<UUID>.mobileprovision` into both `~/Library/MobileDevice/Provisioning Profiles` and `~/Library/Developer/Xcode/UserData/Provisioning Profiles`, builds multi-target `ExportOptions.plist`, and uploads via pure-Python `buildUploads`.
 
 ## 5. Fast Troubleshooting Lookup
 
-- **Exit code 1 on `doctor`**: Fix blockers (`XX`) in order from Group 1 to Group 7; earlier blockers invalidate downstream cloud checks.
-- **`MAC verification failed (wrong password?)` in macOS CI**: The password is usually right; macOS `security import` rejects AES-256 PKCS#12 MACs and requires `-certpbe PBE-SHA1-3DES -keypbe PBE-SHA1-3DES -macalg sha1` (handled automatically by `apple-auto.py` when `openssl` is present).
-- **HTTP 409 during TestFlight upload**: Check `python tools/ship.py status` before retrying — Apple often accepted the binary and is indexing it (`PROCESSING`), or `CURRENT_PROJECT_VERSION` collided with a previously uploaded build.
-- **90713 / 90022 Missing Icon on upload**: Ensure `<xcodeDir>/Assets.xcassets/AppIcon.appiconset/` contains an opaque (no-alpha) 1024×1024 PNG **and** `project.yml` includes `ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon`.
+- **`App 图标含 Alpha 透明通道` / `ITMS-90022`**: App Store icons must be 1024×1024 RGB with no alpha channel (`color_type` 2, no `tRNS` chunk). Fix locally with `python tools/make-icon.py <logo.png> --out <xcodeDir>/Assets.xcassets/AppIcon.appiconset`.
+- **`缺少本地 .entitlements 声明的 App Groups / iCloud 容器`**: Open `developer.apple.com/account/resources/identifiers/list`, enable the capability and select the container on the App ID, then re-run `python tools/ship.py setup` and `python tools/ship.py secrets`.
+- **`MAC verification failed (wrong password?)` in macOS CI**: macOS `security import` requires 3DES + SHA1 PKCS#12 (`-certpbe PBE-SHA1-3DES -keypbe PBE-SHA1-3DES -macalg sha1`), handled automatically by `apple-auto.py` when `openssl` is installed.
+- **HTTP 409 during upload**: Run `python tools/ship.py status --json` before retrying — either the binary is already `PROCESSING` / `VALID`, or `CURRENT_PROJECT_VERSION` collided with an existing build.
 
-Further architectural and error details:
-- User guide: [README.md](README.md)
-- 18 real-world signing & CI pitfalls: [docs/pitfalls.md](docs/pitfalls.md)
-- Data flow & release sequence: [docs/architecture.md](docs/architecture.md)
-- App Store Connect REST API notes: [docs/asc-api.md](docs/asc-api.md)
+Further details: [README.md](README.md) · [docs/pitfalls.md](docs/pitfalls.md) · [docs/architecture.md](docs/architecture.md) · [docs/asc-api.md](docs/asc-api.md)

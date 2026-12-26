@@ -12,13 +12,27 @@ import sys
 from pathlib import Path
 
 
+def _has_xcodeproj(d):
+    if not d.is_dir():
+        return False
+    return any(
+        p.is_dir() and p.name.lower() != "pods.xcodeproj" and (p / "project.pbxproj").is_file()
+        for p in d.glob("*.xcodeproj")
+    )
+
+
 def _detect_project_dir(cwd):
-    """Resolve the target iOS directory (containing project.yml or ship.config.json)."""
+    """Resolve the target iOS directory (containing project.yml, ship.config.json, or *.xcodeproj)."""
     cwd = Path(cwd).resolve()
-    if (cwd / "project.yml").exists() or (cwd / "ship.config.json").exists():
+    if (cwd / "project.yml").exists() or (cwd / "ship.config.json").exists() or _has_xcodeproj(cwd):
         return cwd
     if (cwd / "ios" / "project.yml").exists() or (cwd / "ios" / "ship.config.json").exists():
         return cwd / "ios"
+    # Native .xcodeproj in ios/, ios/App/ (Capacitor), app/ios/App/ (Capacitor monorepo):
+    # keep cwd as IOS_DIR so relative xcodeproj paths & root git commands resolve cleanly!
+    for sub in (cwd / "ios", cwd / "ios" / "App", cwd / "app" / "ios", cwd / "app" / "ios" / "App"):
+        if _has_xcodeproj(sub):
+            return cwd
     return cwd
 
 
@@ -39,7 +53,6 @@ def main(argv=None):
     if argv is not None:
         sys.argv = [sys.argv[0]] + list(argv)
 
-    # Optional --project-dir / -C override before delegating to ship.py argparse
     args = list(sys.argv[1:])
     project_override = ""
     cleaned = []

@@ -7,30 +7,36 @@
 
 拿到 .p8 + Key ID + Issuer ID 之后，剩下全部由这个脚本完成：
 
-  1. 本地生成 RSA 2048 私钥 + CSR
-  2. 上传 CSR 让 Apple 签成发布证书，下载 .cer
-  3. 合成 .p12（密码自动生成，随 secret 一起给你）
+  1. 本地生成（或从 .p8 确定性派生）RSA 2048 私钥 + CSR
+  2. 上传 CSR 让 Apple 签成发布证书（或按公钥自动复用线上已有证书），下载 .cer
+  3. 合成 .p12（3DES + SHA1，密码自动生成，随 secret 一起给你）
   4. 建 Bundle ID（已存在就复用）
-  5. 建 App Store 描述文件，下载 .mobileprovision
-  6. 把 8 个 GitHub Secrets 打印出来并写进 cert/secrets.txt
+  5. 建 App Store 描述文件，下载 .mobileprovision 并用 plistlib 本地核验内嵌权限
+  6. 把 GitHub Secrets 打印出来并写进 cert/secrets.txt
 
 用法：
   python apple-auto.py --p8 AuthKey_ABC12345.p8 --key-id ABC12345 --issuer-id 69a6de7c-xxxx-xxxx-xxxx-xxxxxxxxxxxx
 
 可选参数：
-  --bundle-id   不给就从 ship.config.json / project.yml 推断
+  --bundle-id   不给就从 ship.config.json / project.yml / *.xcodeproj 推断
   --profile     描述文件名（不给就用 <app-name> AppStore）
   --out         默认 ./cert
+  --derive-key  从 .p8 密钥通过 HMAC-DRBG(SHA-256) 确定性派生固定 RSA-2048 私钥，换机零备份复用既有证书
+  --reuse-cert  复用已有目录里的 distribution.key + distribution.cer
   --check       只验证 API Key 是否有效，不创建任何东西
   --force       强制重新签证书（默认会复用 cert/ 里已有的）
 
-不需要 openssl，不需要 Mac，不需要钥匙串访问。
+不需要 openssl（仅在导出老 macOS 钥匙串兼容的 3DES .p12 时优先调用），不需要 Mac，不需要钥匙串访问。
 """
 
 import argparse
 import base64
+import datetime as _dt
+import hashlib
+import hmac
 import json
 import os
+import plistlib
 import re
 import secrets
 import string
@@ -51,7 +57,7 @@ try:
 except Exception:
     pass
 
-API = "https://api.appstoreconnect.apple.com"
+API = os.environ.get("ASC_API_BASE") or "https://api.appstoreconnect.apple.com"
 JWT_TTL = 900  # Apple 上限 20 分钟，留足余量取 15 分钟
 
 
@@ -99,6 +105,488 @@ def require_crypto():
         )
 
 
+# ---------------------------------------------------------------- .p8 读取与标准化（兼容 PEM 原文 / \n 转义 / Base64）
+
+def decode_p8_text(raw_input):
+    """把各种形态的 .p8 输入（原始 PEM、单行 \\n 转义 PEM、整份 Base64 编码）还原为标准 PEM bytes。
+
+    无效时返回 None，不抛异常，方便 resolve_p8 逐级兜底。
+    """
+    if raw_input is None:
+        return None
+    if isinstance(raw_input, bytes):
+        try:
+            text = raw_input.decode("utf-8")
+        except UnicodeDecodeError:
+            try:
+                text = raw_input.decode("latin1")
+            except Exception:
+                return None
+    else:
+        text = str(raw_input)
+
+    text = text.strip().replace("\\n", "\n").replace("\r\n", "\n").replace("\r", "\n")
+    if not text:
+        return None
+
+    m = re.search(
+        r"-----BEGIN ([A-Z ]*PRIVATE KEY)-----([\s\S]*?)-----END \1-----",
+        text,
+    )
+    if m:
+        label = m.group(1)
+        body_b64 = re.sub(r"[^A-Za-z0-9+/=]", "", m.group(2))
+        if not body_b64:
+            return None
+        try:
+            der = base64.b64decode(body_b64, validate=True)
+        except Exception:
+            return None
+        if len(der) < 32:
+            return None
+        wrapped = "\n".join(body_b64[i:i + 64] for i in range(0, len(body_b64), 64))
+        return f"-----BEGIN {label}-----\n{wrapped}\n-----END {label}-----\n".encode("ascii")
+
+    # 没有 PEM 头：可能是整份 .p8 文件的 Base64，或者裸 PKCS#8 DER 的 Base64
+    compact = re.sub(r"\s+", "", text)
+    if not compact or not re.match(r"^[A-Za-z0-9+/=]+$", compact):
+        return None
+    # 补齐可能缺失的 = 号
+    padded = compact + ("=" * ((-len(compact)) % 4))
+    try:
+        decoded = base64.b64decode(padded, validate=False)
+    except Exception:
+        return None
+
+    if b"BEGIN " in decoded and b"PRIVATE KEY" in decoded:
+        return decode_p8_text(decoded)
+
+    # 裸 PKCS#8 DER（以 SEQUENCE 0x30 开头且长度合理）
+    if len(decoded) >= 64 and decoded[0] == 0x30:
+        b64 = base64.b64encode(decoded).decode("ascii")
+        wrapped = "\n".join(b64[i:i + 64] for i in range(0, len(b64), 64))
+        return f"-----BEGIN PRIVATE KEY-----\n{wrapped}\n-----END PRIVATE KEY-----\n".encode("ascii")
+
+    return None
+
+
+def read_p8_pem_bytes(p8_path):
+    """读取磁盘上的 .p8 文件（兼容文件里存了原始 PEM 或 Base64 编码的 .p8）。"""
+    with open(p8_path, "rb") as f:
+        raw = f.read()
+    norm = decode_p8_text(raw)
+    return norm if norm is not None else raw
+
+
+# ---------------------------------------------------------------- 确定性派生 RSA-2048 私钥（源自 shade-lab HMAC-DRBG 算法）
+# 注意：以下常数与步骤与 bocmiao/shade-lab 的 deriveSigningKey 逐字节对齐。
+# 同一把 .p8 在任何平台、任何机器推导出的 RSA-2048 模数完全相同，切勿改动算法细节。
+
+class HmacDrbg:
+    """NIST SP 800-90A HMAC_DRBG (SHA-256)。"""
+
+    def __init__(self, seed):
+        self.K = b"\x00" * 32
+        self.V = b"\x01" * 32
+        self.update(seed)
+
+    @staticmethod
+    def _hmac(key, *parts):
+        h = hmac.new(key, digestmod=hashlib.sha256)
+        for p in parts:
+            h.update(p)
+        return h.digest()
+
+    def update(self, data=b""):
+        self.K = self._hmac(self.K, self.V, b"\x00", data)
+        self.V = self._hmac(self.K, self.V)
+        if data:
+            self.K = self._hmac(self.K, self.V, b"\x01", data)
+            self.V = self._hmac(self.K, self.V)
+
+    def bytes(self, n):
+        out = bytearray()
+        while len(out) < n:
+            self.V = self._hmac(self.K, self.V)
+            out.extend(self.V)
+        self.update()
+        return bytes(out[:n])
+
+
+_RSA_E = 65537
+
+
+def _odd_primes_under(lim=20000):
+    sieve = bytearray(lim)
+    out = []
+    for i in range(3, lim, 2):
+        if not sieve[i]:
+            out.append(i)
+            for j in range(i * i, lim, 2 * i):
+                sieve[j] = 1
+    return out
+
+
+_ODD_PRIMES = _odd_primes_under(20000)
+_MR_BASES = (2,) + tuple(_ODD_PRIMES[:39])
+
+
+def _mod_inv(a, m):
+    r0, r1 = a % m, m
+    s0, s1 = 1, 0
+    while r1:
+        q = r0 // r1
+        r0, r1 = r1, r0 - q * r1
+        s0, s1 = s1, s0 - q * s1
+    if r0 != 1:
+        raise ValueError("不可逆")
+    return s0 % m
+
+
+def _is_probable_prime(n):
+    d = n - 1
+    s = 0
+    while (d & 1) == 0:
+        d >>= 1
+        s += 1
+    for a in _MR_BASES:
+        x = pow(a, d, n)
+        if x == 1 or x == n - 1:
+            continue
+        for _ in range(1, s):
+            x = (x * x) % n
+            if x == n - 1:
+                break
+        else:
+            return False
+    return True
+
+
+def _gen_prime(drbg, bits):
+    nbytes = bits // 8
+    while True:
+        buf = bytearray(drbg.bytes(nbytes))
+        buf[0] |= 0xC0
+        buf[-1] |= 1
+        base = int.from_bytes(buf, "big")
+        rems = [base % p for p in _ODD_PRIMES]
+        for delta in range(0, 1 << 16, 2):
+            composite = False
+            for idx, p in enumerate(_ODD_PRIMES):
+                if (rems[idx] + delta) % p == 0:
+                    composite = True
+                    break
+            if composite:
+                continue
+            c = base + delta
+            if c.bit_length() != bits:
+                break
+            if (c - 1) % _RSA_E == 0:
+                continue
+            if _is_probable_prime(c):
+                return c
+
+
+def _der_len(n):
+    if n < 128:
+        return bytes([n])
+    b = []
+    while n:
+        b.insert(0, n & 0xFF)
+        n >>= 8
+    return bytes([0x80 | len(b)] + b)
+
+
+def _der_tlv(tag, body):
+    return bytes([tag]) + _der_len(len(body)) + body
+
+
+def _der_seq(parts):
+    return _der_tlv(0x30, b"".join(parts))
+
+
+def _der_int(v):
+    if v == 0:
+        return _der_tlv(0x02, b"\x00")
+    length = (v.bit_length() + 7) // 8
+    b = v.to_bytes(length, "big")
+    if b[0] & 0x80:
+        b = b"\x00" + b
+    return _der_tlv(0x02, b)
+
+
+def _read_asn1_tlv(buf, off):
+    if off + 2 > len(buf):
+        raise ValueError("ASN.1 截断")
+    tag = buf[off]
+    length = buf[off + 1]
+    hl = 2
+    if length & 0x80:
+        nbytes = length & 0x7F
+        if off + 2 + nbytes > len(buf):
+            raise ValueError("ASN.1 长度截断")
+        length = int.from_bytes(buf[off + 2:off + 2 + nbytes], "big")
+        hl = 2 + nbytes
+    end = off + hl + length
+    if end > len(buf):
+        raise ValueError("ASN.1 内容越界")
+    return tag, off + hl, end
+
+
+def extract_p8_ec_scalar(p8_pem_or_text):
+    """纯标准库从 PKCS#8 (.p8) PEM/Base64 中提取 32 字节 P-256 私钥标量 d。"""
+    pem = decode_p8_text(p8_pem_or_text)
+    if not pem:
+        raise ValueError("无效的 .p8 私钥文本")
+    lines = [ln.strip() for ln in pem.decode("ascii").splitlines() if not ln.startswith("-----")]
+    der = base64.b64decode("".join(lines))
+
+    # PKCS#8 PrivateKeyInfo ::= SEQUENCE { version INTEGER, alg SEQUENCE, privateKey OCTET STRING }
+    tag, body_off, end = _read_asn1_tlv(der, 0)
+    if tag != 0x30:
+        raise ValueError("PKCS#8 顶层不是 SEQUENCE")
+    cur = body_off
+    # version
+    t_ver, _, cur = _read_asn1_tlv(der, cur)
+    # algorithm identifier
+    t_alg, _, cur = _read_asn1_tlv(der, cur)
+    if t_ver == 0x02 and t_alg == 0x30 and cur < end:
+        # PKCS#8: privateKey OCTET STRING 内含 SEC1 ECPrivateKey
+        t_oct, oct_off, _ = _read_asn1_tlv(der, cur)
+        if t_oct != 0x04:
+            raise ValueError("PKCS#8 缺少 privateKey OCTET STRING")
+        sec1 = der[oct_off:_]
+    else:
+        # 直接是 SEC1 ECPrivateKey
+        sec1 = der
+
+    # SEC1 ECPrivateKey ::= SEQUENCE { version INTEGER(1), privateKey OCTET STRING (32B), ... }
+    t_seq, s_off, _ = _read_asn1_tlv(sec1, 0)
+    if t_seq != 0x30:
+        raise ValueError("ECPrivateKey 不是 SEQUENCE")
+    _, _, next_off = _read_asn1_tlv(sec1, s_off)  # skip version
+    t_key, k_off, k_end = _read_asn1_tlv(sec1, next_off)
+    if t_key != 0x04:
+        raise ValueError("ECPrivateKey 缺少标量 OCTET STRING")
+    raw_d = sec1[k_off:k_end]
+    if len(raw_d) > 32:
+        raw_d = raw_d[-32:]
+    elif len(raw_d) < 32:
+        raw_d = (b"\x00" * (32 - len(raw_d))) + raw_d
+    return raw_d
+
+
+def derive_rsa_key_from_scalar(scalar_32b):
+    """由 32 字节 EC 标量确定性推导 RSA-2048 私钥（纯标准库）。
+
+    返回 dict: {
+      "pkcs1_der": bytes,
+      "pem": bytes,
+      "n": int, "e": int, "d": int, "p": int, "q": int,
+      "dmp1": int, "dmq1": int, "iqmp": int,
+      "n_jwk_b64url": str,
+    }
+    """
+    if len(scalar_32b) != 32:
+        raise ValueError("EC P-256 标量必须为 32 字节")
+    seed = hmac.new(
+        scalar_32b,
+        b"shade-lab/apple-distribution/rsa-2048/v1",
+        hashlib.sha256,
+    ).digest()
+    p = _gen_prime(HmacDrbg(seed + b"p"), 1024)
+    q = _gen_prime(HmacDrbg(seed + b"q"), 1024)
+    if p == q:
+        raise RuntimeError("派生失败：p == q")
+    if p < q:
+        p, q = q, p
+    n = p * q
+    if n.bit_length() != 2048:
+        raise RuntimeError("派生模数位数异常")
+    p1 = p - 1
+    q1 = q - 1
+    # gcd(p-1, q-1)
+    a, b = p1, q1
+    while b:
+        a, b = b, a % b
+    lam = (p1 // a) * q1
+    d = _mod_inv(_RSA_E, lam)
+    dmp1 = d % p1
+    dmq1 = d % q1
+    iqmp = _mod_inv(q, p)
+
+    pkcs1_der = _der_seq([
+        _der_int(0),
+        _der_int(n),
+        _der_int(_RSA_E),
+        _der_int(d),
+        _der_int(p),
+        _der_int(q),
+        _der_int(dmp1),
+        _der_int(dmq1),
+        _der_int(iqmp),
+    ])
+    b64 = base64.b64encode(pkcs1_der).decode("ascii")
+    wrapped = "\n".join(b64[i:i + 64] for i in range(0, len(b64), 64))
+    pem = f"-----BEGIN RSA PRIVATE KEY-----\n{wrapped}\n-----END RSA PRIVATE KEY-----\n".encode("ascii")
+    n_jwk = base64.urlsafe_b64encode(n.to_bytes(256, "big")).rstrip(b"=").decode("ascii")
+    return {
+        "pkcs1_der": pkcs1_der,
+        "pem": pem,
+        "n": n,
+        "e": _RSA_E,
+        "d": d,
+        "p": p,
+        "q": q,
+        "dmp1": dmp1,
+        "dmq1": dmq1,
+        "iqmp": iqmp,
+        "n_jwk_b64url": n_jwk,
+    }
+
+
+def derive_rsa_key_from_p8(p8_pem_or_text):
+    """直接从 .p8 文本或 PEM bytes 派生固定 RSA-2048 私钥材料（纯标准库）。"""
+    scalar = extract_p8_ec_scalar(p8_pem_or_text)
+    return derive_rsa_key_from_scalar(scalar)
+
+
+def derive_key_and_csr(p8_path, app_name="iOS App"):
+    """从 .p8 文件确定性派生 cryptography RSA-2048 私钥并生成 CSR。"""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.x509.oid import NameOID
+
+    pem_bytes = read_p8_pem_bytes(p8_path)
+    derived = derive_rsa_key_from_p8(pem_bytes)
+    key = serialization.load_der_private_key(derived["pkcs1_der"], password=None)
+    csr = (
+        x509.CertificateSigningRequestBuilder()
+        .subject_name(
+            x509.Name(
+                [
+                    x509.NameAttribute(NameOID.COMMON_NAME, f"{app_name} Distribution"),
+                    x509.NameAttribute(NameOID.ORGANIZATION_NAME, app_name),
+                    x509.NameAttribute(NameOID.COUNTRY_NAME, "CN"),
+                ]
+            )
+        )
+        .sign(key, hashes.SHA256())
+    )
+    csr_pem = csr.public_bytes(serialization.Encoding.PEM)
+    return key, derived["pem"], csr_pem
+
+
+# ---------------------------------------------------------------- CMS .mobileprovision 解析与权限核验（纯标准库）
+
+def parse_mobileprovision(raw_bytes):
+    """从 .mobileprovision (CMS / PKCS#7 信封) 中提取并解析内嵌 XML plist。
+
+    无需 openssl 或 macOS `security cms -D`，Windows / Linux 纯标准库直接可用。
+    返回结构化 dict；解析失败抛出 ValueError。
+    """
+    if isinstance(raw_bytes, (str, os.PathLike)):
+        with open(raw_bytes, "rb") as f:
+            raw_bytes = f.read()
+
+    start = raw_bytes.find(b"<?xml")
+    end_tag = b"</plist>"
+    end = raw_bytes.find(end_tag, start) if start >= 0 else -1
+    if start < 0 or end < 0:
+        raise ValueError("不是有效的 .mobileprovision 文件（未找到内嵌 XML plist）")
+
+    xml_bytes = raw_bytes[start:end + len(end_tag)]
+    pl = plistlib.loads(xml_bytes)
+    if not isinstance(pl, dict):
+        raise ValueError("内嵌 plist 顶层不是字典")
+
+    ent = pl.get("Entitlements") or {}
+    team_list = pl.get("TeamIdentifier") or []
+    team_id = team_list[0] if team_list else (ent.get("com.apple.developer.team-identifier") or "")
+    app_ident = ent.get("application-identifier") or ""
+    bundle_id = app_ident
+    if team_id and app_ident.startswith(team_id + "."):
+        bundle_id = app_ident[len(team_id) + 1:]
+    elif "." in app_ident:
+        bundle_id = app_ident.split(".", 1)[1]
+
+    app_groups = [
+        g for g in (ent.get("com.apple.security.application-groups") or [])
+        if isinstance(g, str) and g.strip()
+    ]
+    icloud_containers = []
+    for k in ("com.apple.developer.icloud-container-identifiers",
+              "com.apple.developer.ubiquity-container-identifiers"):
+        for c in (ent.get(k) or []):
+            if isinstance(c, str) and c.strip() and c.strip() not in icloud_containers:
+                icloud_containers.append(c.strip())
+
+    exp = pl.get("ExpirationDate")
+    if isinstance(exp, _dt.datetime) and exp.tzinfo is None:
+        exp = exp.replace(tzinfo=_dt.timezone.utc)
+
+    return {
+        "name": pl.get("Name") or "",
+        "uuid": pl.get("UUID") or "",
+        "teamId": team_id,
+        "appIdName": pl.get("AppIDName") or "",
+        "applicationIdentifier": app_ident,
+        "bundleId": bundle_id,
+        "expirationDate": exp,
+        "entitlements": ent,
+        "appGroups": app_groups,
+        "icloudContainers": icloud_containers,
+        "developerCertificates": pl.get("DeveloperCertificates") or [],
+        "provisionsAllDevices": bool(pl.get("ProvisionsAllDevices")),
+        "provisionedDevices": pl.get("ProvisionedDevices") or [],
+    }
+
+
+def audit_profile_entitlements(profile_info, expected_bundle_id="",
+                               expected_app_groups=None,
+                               expected_icloud_containers=None,
+                               now=None):
+    """核对 .mobileprovision 内嵌权限是否满足本地工程声明的 Bundle ID / App Groups / iCloud 容器。"""
+    if isinstance(profile_info, (bytes, bytearray)):
+        profile_info = parse_mobileprovision(profile_info)
+
+    now = now or _dt.datetime.now(_dt.timezone.utc)
+    exp = profile_info.get("expirationDate")
+    expired = False
+    if isinstance(exp, _dt.datetime):
+        exp_utc = exp if exp.tzinfo else exp.replace(tzinfo=_dt.timezone.utc)
+        expired = exp_utc <= now
+
+    prof_bid = profile_info.get("bundleId") or ""
+    bundle_match = True
+    if expected_bundle_id:
+        if prof_bid == "*":
+            bundle_match = True
+        elif prof_bid.endswith(".*"):
+            prefix = prof_bid[:-1]
+            bundle_match = expected_bundle_id.startswith(prefix)
+        else:
+            bundle_match = (prof_bid == expected_bundle_id)
+
+    have_groups = set(profile_info.get("appGroups") or [])
+    want_groups = [g for g in (expected_app_groups or []) if g]
+    missing_groups = [g for g in want_groups if g not in have_groups]
+
+    have_icloud = set(profile_info.get("icloudContainers") or [])
+    want_icloud = [c for c in (expected_icloud_containers or []) if c]
+    missing_icloud = [c for c in want_icloud if c not in have_icloud]
+
+    ok_flag = bundle_match and (not expired) and (not missing_groups) and (not missing_icloud)
+    return {
+        "ok": ok_flag,
+        "bundleMatch": bundle_match,
+        "profileBundleId": prof_bid,
+        "expired": expired,
+        "missingAppGroups": missing_groups,
+        "missingIcloudContainers": missing_icloud,
+    }
+
+
 # ---------------------------------------------------------------- JWT
 
 def make_jwt(p8_path, key_id, issuer_id):
@@ -108,11 +596,10 @@ def make_jwt(p8_path, key_id, issuer_id):
     from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 
     try:
-        with open(p8_path, "rb") as f:
-            pem = f.read()
+        pem = read_p8_pem_bytes(p8_path)
     except FileNotFoundError:
         die(
-            "找不到私钥文件：" + p8_path,
+            "找不到私钥文件：" + str(p8_path),
             "确认文件名是 AuthKey_XXXXXXXX.p8 这种，且和你放脚本的目录对上。\n"
             "注意这个文件 Apple 只让下载一次，丢了只能吊销重建。",
         )
@@ -194,12 +681,7 @@ def api_err(payload):
 # ---------------------------------------------------------------- 证书
 
 def gen_key_and_csr(app_name="iOS App"):
-    """生成 RSA 私钥和 CSR。
-
-    app_name 只影响 CSR 里的 Common Name，而 Apple 签发时不看这个字段
-    （真正决定归属的是你的账号和 Team ID），所以填什么都不影响能不能签。
-    留着是为了在后台的证书列表里认得出是哪个项目的。
-    """
+    """生成 RSA-2048 私钥和 CSR。"""
     from cryptography import x509
     from cryptography.hazmat.primitives import hashes, serialization
     from cryptography.hazmat.primitives.asymmetric import rsa
@@ -228,16 +710,133 @@ def gen_key_and_csr(app_name="iOS App"):
     return key, key_pem, csr_pem
 
 
-def build_p12(key, cer_der, password, warn=True, friendly_name=None):
-    """合成 .p12。
+def find_matching_remote_cert(token, pub_key):
+    """在 Apple 账号现有的 DISTRIBUTION 证书中按公钥（SPKI）查找匹配且未过期的那一张。
 
-    格式有讲究，别再改回去：
-      cryptography 默认给 AES-256 加密 + SHA256 MAC（PKCS#12 v1.1）。
-      openssl 能读，但 macOS 的 Security.framework 只认老的 3DES + SHA1 MAC，
-      `security import` 会报 "MAC verification failed during PKCS12 import
-      (wrong password?)" —— 提示语说密码错，其实密码是对的，是算法不认。
-      这个坑在 CI 里查了两轮才发现，所以这里优先走 openssl 精确指定算法。
+    返回 (cert_id, cer_der_bytes, cert_x509) 或 (None, None, None)。
     """
+    from cryptography import x509 as _x509
+    from cryptography.hazmat.primitives import serialization as _ser
+
+    want_spki = pub_key.public_bytes(_ser.Encoding.DER, _ser.PublicFormat.SubjectPublicKeyInfo)
+    next_url = "/v1/certificates?filter[certificateType]=DISTRIBUTION&limit=200"
+    now = _dt.datetime.now(_dt.timezone.utc)
+
+    while next_url:
+        st, payload = api("GET", next_url, token)
+        if st != 200:
+            break
+        for it in (payload.get("data") or []):
+            content = (it.get("attributes") or {}).get("certificateContent")
+            if not content:
+                continue
+            try:
+                der = base64.b64decode(content)
+                cert = _x509.load_der_x509_certificate(der)
+                spki = cert.public_key().public_bytes(
+                    _ser.Encoding.DER, _ser.PublicFormat.SubjectPublicKeyInfo
+                )
+                end_utc = getattr(cert, "not_valid_after_utc", None)
+                if end_utc is None:
+                    end_utc = cert.not_valid_after.replace(tzinfo=_dt.timezone.utc)
+                if spki == want_spki and end_utc > (now + _dt.timedelta(days=1)):
+                    return it.get("id"), der, cert
+            except Exception:
+                continue
+        next_url = ((payload.get("links") or {}).get("next")) or None
+    return None, None, None
+
+
+def provision_bundle_and_profile(token, identifier, display_name, profile_name, cert_id):
+    """幂等注册 Bundle ID 并使用指定 cert_id 重新签发 IOS_APP_STORE 描述文件。
+
+    供主包与所有 app-extension / watchapp2 扩展复用同一张证书循环调用。
+    返回 dict: {"bundle_resource_id", "team_id", "profile_id", "profile_uuid", "profile_name", "profile_bytes"}。
+    失败时抛出 RuntimeError。
+    """
+    st, payload = api("GET", "/v1/bundleIds?filter[identifier]=" + urllib.parse.quote(identifier), token)
+    bundle_res_id = None
+    team_id = ""
+    if st == 200:
+        for it in (payload.get("data") or []):
+            if (it.get("attributes") or {}).get("identifier") == identifier:
+                bundle_res_id = it.get("id")
+                team_id = (it.get("attributes") or {}).get("seedId") or ""
+                break
+
+    if not bundle_res_id:
+        clean_name = re.sub(r"[^A-Za-z0-9 ]+", " ", display_name or identifier).strip() or "iOS App"
+        body = {
+            "data": {
+                "type": "bundleIds",
+                "attributes": {
+                    "identifier": identifier,
+                    "name": clean_name,
+                    "platform": "UNIVERSAL",
+                },
+            }
+        }
+        st, payload = api("POST", "/v1/bundleIds", token, body)
+        if st not in (200, 201):
+            body["data"]["attributes"]["platform"] = "IOS"
+            st, payload = api("POST", "/v1/bundleIds", token, body)
+        if st not in (200, 201):
+            raise RuntimeError(f"建 Bundle ID {identifier} 失败（HTTP {st}）：{api_err(payload)}")
+        bundle_res_id = (payload.get("data") or {}).get("id")
+        team_id = ((payload.get("data") or {}).get("attributes") or {}).get("seedId") or ""
+
+    # 清理同名旧描述文件，保证幂等并拉取最新关联的 Capabilities（App Groups / iCloud）
+    st_p, payload_p = api(
+        "GET",
+        "/v1/profiles?filter[name]=" + urllib.parse.quote(profile_name) + "&limit=200",
+        token,
+    )
+    if st_p == 200:
+        for it in (payload_p.get("data") or []):
+            if (it.get("attributes") or {}).get("name") == profile_name:
+                api("DELETE", "/v1/profiles/" + it.get("id"), token)
+
+    body_prof = {
+        "data": {
+            "type": "profiles",
+            "attributes": {
+                "name": profile_name,
+                "profileType": "IOS_APP_STORE",
+            },
+            "relationships": {
+                "bundleId": {"data": {"type": "bundleIds", "id": bundle_res_id}},
+                "certificates": {"data": [{"type": "certificates", "id": cert_id}]},
+            },
+        }
+    }
+    st_c, payload_c = api("POST", "/v1/profiles", token, body_prof)
+    if st_c not in (200, 201):
+        raise RuntimeError(f"建描述文件「{profile_name}」失败（HTTP {st_c}）：{api_err(payload_c)}")
+
+    prof = payload_c.get("data") or {}
+    attrs = prof.get("attributes") or {}
+    content = attrs.get("profileContent")
+    if not content:
+        raise RuntimeError(f"Apple 返回的描述文件「{profile_name}」没有内容")
+    prof_bytes = base64.b64decode(content)
+    uuid_val = attrs.get("uuid") or ""
+    if not uuid_val:
+        try:
+            uuid_val = parse_mobileprovision(prof_bytes).get("uuid") or ""
+        except Exception:
+            pass
+    return {
+        "bundle_resource_id": bundle_res_id,
+        "team_id": team_id,
+        "profile_id": prof.get("id") or "",
+        "profile_uuid": uuid_val,
+        "profile_name": profile_name,
+        "profile_bytes": prof_bytes,
+    }
+
+
+def build_p12(key, cer_der, password, warn=True, friendly_name=None):
+    """合成 .p12（优先走 openssl 3DES + SHA1 MAC 以兼容 macOS Security.framework）。"""
     import shutil
     import subprocess
     import tempfile
@@ -272,7 +871,6 @@ def build_p12(key, cer_der, password, warn=True, friendly_name=None):
             "-name", friendly_name or (APP_NAME + " Distribution"),
         ]
 
-        # 先试完整版（OpenSSL 1.1.1+ 才有 -macalg）
         for cmd in (base + ["-macalg", "sha1"], base):
             try:
                 r = subprocess.run(cmd, capture_output=True, text=True)
@@ -284,8 +882,6 @@ def build_p12(key, cer_der, password, warn=True, friendly_name=None):
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
-    # 没有 openssl，退回 cryptography 的默认格式。
-    # 文件本身没问题，但 macOS 的 security import 可能导不进去——先说清楚。
     if warn:
         info("提示：本机没有可用的 openssl，.p12 用默认算法生成")
         info("      如果要拿去 macOS 的 CI 签名，建议装 openssl 后重跑")
@@ -306,14 +902,38 @@ def rand_password(n=24):
     return "".join(secrets.choice(alphabet) for _ in range(n))
 
 
-def infer_app_name():
-    """猜个项目名，纯为了显示和命名好看。
+def _load_shipconfig():
+    try:
+        import importlib.util
+        here = os.path.dirname(os.path.abspath(__file__))
+        sc_path = os.path.join(here, "shipconfig.py")
+        if os.path.exists(sc_path):
+            spec = importlib.util.spec_from_file_location("_sc_aa", sc_path)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+    except Exception:
+        pass
+    return None
 
-    顺序：ship.config.json 的 appName → project.yml 的 CFBundleDisplayName
-    → project.yml 的第一个 target 名 → 兜底。
-    """
+
+def infer_app_name():
+    """猜个项目名，支持 ship.config.json / project.yml / *.xcodeproj。"""
     here = os.path.dirname(os.path.abspath(__file__))
     parent = os.path.dirname(here)
+    env_dir = os.environ.get("IOS_SHIP_PROJECT_DIR", "").strip()
+    target_dir = env_dir or parent
+
+    sc_mod = _load_shipconfig()
+    if sc_mod:
+        try:
+            cfg = sc_mod.load(target_dir)
+            if cfg.get("appName"):
+                return cfg["appName"]
+            if cfg.get("scheme"):
+                return cfg["scheme"]
+        except Exception:
+            pass
 
     for d in (here, parent):
         cfg = os.path.join(d, "ship.config.json")
@@ -328,49 +948,22 @@ def infer_app_name():
             except Exception:
                 pass
 
-    proj = os.path.join(parent, "project.yml")
-    if os.path.exists(proj):
-        try:
-            txt = open(proj, encoding="utf-8", errors="replace").read()
-            m = re.search(r"CFBundleDisplayName:\s*(.+)", txt)
-            if m:
-                return m.group(1).strip().strip('"').strip("'")
-            m = re.search(r"^targets:\s*$\s*^  (\w+):", txt, re.M)
-            if m:
-                return m.group(1)
-        except Exception:
-            pass
-
     return "iOS App"
 
 
 def infer_bundle_id():
-    """猜 Bundle ID。
-
-    顺序：ship.config.json 的 bundleId → project.yml 的
-    PRODUCT_BUNDLE_IDENTIFIER → 空字符串（交给调用方去问）。
-    """
+    """猜 Bundle ID，支持 ship.config.json / project.yml / *.xcodeproj。"""
     here = os.path.dirname(os.path.abspath(__file__))
     parent = os.path.dirname(here)
+    env_dir = os.environ.get("IOS_SHIP_PROJECT_DIR", "").strip()
+    target_dir = env_dir or parent
 
-    for d in (here, parent):
-        cfg = os.path.join(d, "ship.config.json")
-        if os.path.exists(cfg):
-            try:
-                with open(cfg, encoding="utf-8") as f:
-                    val = (json.load(f) or {}).get("bundleId")
-                if val:
-                    return val
-            except Exception:
-                pass
-
-    proj = os.path.join(parent, "project.yml")
-    if os.path.exists(proj):
+    sc_mod = _load_shipconfig()
+    if sc_mod:
         try:
-            txt = open(proj, encoding="utf-8", errors="replace").read()
-            m = re.search(r"PRODUCT_BUNDLE_IDENTIFIER:\s*([\w.\-]+)", txt)
-            if m:
-                return m.group(1)
+            cfg = sc_mod.load(target_dir)
+            if cfg.get("bundleId"):
+                return cfg["bundleId"]
         except Exception:
             pass
 
@@ -378,11 +971,7 @@ def infer_bundle_id():
 
 
 def detect_repo():
-    """猜当前仓库的 owner/name，纯为了打印一个能点的链接。
-
-    先试 gh（最准，能处理 remote 不叫 origin 的情况），
-    再退回解析 git remote 的 URL。都不行返回空字符串。
-    """
+    """猜当前仓库的 owner/name，纯为了打印一个能点的链接。"""
     import subprocess
 
     try:
@@ -409,7 +998,7 @@ def detect_repo():
 
 
 def find_p8():
-    """在几个最可能的位置找 AuthKey_*.p8，省得让人手打路径。"""
+    """在几个最可能的位置找 AuthKey_*.p8，省得让人手打路径。返回按修改时间降序的 list[str]。"""
     import glob
 
     here = os.path.dirname(os.path.abspath(__file__))
@@ -422,7 +1011,6 @@ def find_p8():
     hits = []
     for p in patterns:
         hits.extend(glob.glob(p))
-    # 去掉重复，保留最新的
     hits = list(dict.fromkeys(hits))
     hits.sort(key=lambda x: os.path.getmtime(x), reverse=True)
     return hits
@@ -430,9 +1018,11 @@ def find_p8():
 
 def infer_key_id(p8_path):
     """Apple 的文件名就是 AuthKey_<KeyID>.p8，Key ID 不用手抄。"""
-    import re
-
-    m = re.search(r"AuthKey_([A-Z0-9]{10})\.p8$", os.path.basename(p8_path))
+    if isinstance(p8_path, (list, tuple)):
+        p8_path = p8_path[0] if p8_path else ""
+    if not p8_path:
+        return ""
+    m = re.search(r"AuthKey_([A-Z0-9]{10})\.p8$", os.path.basename(str(p8_path)))
     return m.group(1) if m else ""
 
 
@@ -466,11 +1056,16 @@ def main():
     ap.add_argument("--key-id", default="", help="Key ID（不填就从文件名推）")
     ap.add_argument("--issuer-id", default="", help="Issuer ID（UUID 形式）")
     ap.add_argument("--app-name", default="", help="项目显示名，不填就从工程文件推断")
-    ap.add_argument("--bundle-id", default="", help="不给就从 ship.config.json / project.yml 推断")
+    ap.add_argument("--bundle-id", default="", help="不给就从 ship.config.json / project.yml / *.xcodeproj 推断")
     ap.add_argument("--profile", default="")
     ap.add_argument("--out", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "cert"))
     ap.add_argument("--check", action="store_true")
     ap.add_argument("--force", action="store_true")
+    ap.add_argument(
+        "--derive-key",
+        action="store_true",
+        help="从 .p8 通过 HMAC-DRBG(SHA-256) 确定性派生固定 RSA-2048 私钥，并自动匹配复用线上既有证书",
+    )
     ap.add_argument(
         "--reuse-cert",
         default="",
@@ -484,14 +1079,13 @@ def main():
     if not args.profile:
         args.profile = APP_NAME + " AppStore"
 
-    # bundle id 不给就推断；推断不出来在这里就问，别等到第 5 步才炸
     if not args.bundle_id:
         args.bundle_id = infer_bundle_id()
         if args.bundle_id:
             print("  Bundle ID 推断为: " + args.bundle_id)
     if not args.bundle_id and not args.check:
         print()
-        print("  不知道该建哪个 Bundle ID（工程目录里没有 ship.config.json / project.yml）。")
+        print("  不知道该建哪个 Bundle ID（工程目录里没有 ship.config.json / project.yml / *.xcodeproj）。")
         print("  格式是反域名，比如 com.yourname.myapp —— 全球唯一，被占了就换一个。")
         args.bundle_id = ask("Bundle ID")
     if args.bundle_id and not re.match(r"^[A-Za-z0-9][A-Za-z0-9.\-]+$", args.bundle_id):
@@ -505,6 +1099,19 @@ def main():
     print("  " + "-" * 52)
 
     # ---- 0. 补全三个必填项
+    if not args.p8:
+        # 支持环境变量 ASC_KEY_CONTENT / ASC_KEY_P8（PEM 原文或 Base64）
+        env_p8 = os.environ.get("ASC_KEY_CONTENT") or os.environ.get("ASC_KEY_P8") or ""
+        if env_p8:
+            pem_bytes = decode_p8_text(env_p8)
+            if pem_bytes:
+                import tempfile
+                fd, tmp_p8 = tempfile.mkstemp(prefix="AuthKey_", suffix=".p8")
+                with os.fdopen(fd, "wb") as f:
+                    f.write(pem_bytes)
+                args.p8 = tmp_p8
+                print("  从环境变量加载了 API 密钥 (.p8)")
+
     if not args.p8:
         hits = find_p8()
         if len(hits) == 1:
@@ -540,12 +1147,14 @@ def main():
         )
 
     if not args.key_id:
-        args.key_id = infer_key_id(args.p8)
+        args.key_id = os.environ.get("ASC_KEY_ID", "").strip() or infer_key_id(args.p8)
         if args.key_id:
-            print("  Key ID 从文件名推出: " + args.key_id)
+            print("  Key ID: " + args.key_id)
         else:
             args.key_id = ask("Key ID（10 位大写字母数字）")
 
+    if not args.issuer_id:
+        args.issuer_id = os.environ.get("ASC_ISSUER_ID", "").strip()
     if not args.issuer_id:
         print()
         print("  还差 Issuer ID。这个是一长串 UUID，在同一个页面上方，")
@@ -559,10 +1168,7 @@ def main():
     out = os.path.abspath(args.out)
     os.makedirs(out, exist_ok=True)
 
-    if args.check:
-        total = 1
-    else:
-        total = 6
+    total = 1 if args.check else 6
 
     # ---- 1. 鉴权
     step(1, total, "验证 API Key")
@@ -575,10 +1181,6 @@ def main():
             "API Key 被拒（401）",
             "四个可能，按可能性排序：\n"
             "  1. 这个 .p8 是「推送密钥」不是「API 密钥」\n"
-            "     两种文件都叫 AuthKey_XXXXXXXXXX.p8，扩展名和内容格式一模一样，\n"
-            "     光看文件分不出来。推送密钥在 developer.apple.com/account -> Keys 生成，\n"
-            "     勾的是 Apple Push Notifications；API 密钥在 appstoreconnect.apple.com\n"
-            "     -> 用户和访问 -> 集成 -> App Store Connect API 生成。\n"
             "  2. Key ID 或 Issuer ID 抄错了（Issuer ID 是 UUID，带横杠，别只抄前半段）\n"
             "  3. 这个 .p8 属于另一个开发者账号，Issuer ID 却是这个账号的——两者必须同属一个 Team\n"
             "  4. 密钥已被吊销（后台能看到状态变成 Revoked）",
@@ -587,17 +1189,13 @@ def main():
         die(
             "API Key 有效，但没有权限（403）",
             "建密钥时 Access 要选 App Manager 或 Admin。\n"
-            "Developer 角色读不了证书，也建不了描述文件。\n\n"
-            "另外确认你用的是「团队密钥」（Team Key），不是「个人密钥」（Individual Key）。\n"
-            "Apple 文档写明个人密钥不能用 Provisioning endpoints——建不了证书和描述文件。\n"
-            "两者名字很像，选错要走到后面才报错。",
+            "另外确认你用的是「团队密钥」（Team Key），不是「个人密钥」（Individual Key）。",
         )
     if status != 200:
         die("鉴权请求失败（HTTP " + str(status) + "）", api_err(payload))
 
     ok("API Key 有效")
 
-    # 顺手从返回里挖 Team ID（seedId 就是 Team ID）
     team_id = ""
     for item in (payload.get("data") or []):
         sid = (item.get("attributes") or {}).get("seedId")
@@ -618,16 +1216,12 @@ def main():
         print("  它属于这个开发者账号，Team ID：")
         print("      " + (team_id if team_id else "（取不到，不影响使用）"))
         print()
-        print("  核对一下这是不是你要打包的那个账号。")
-        print("  如果你本来就是从别的项目留下的密钥，只要属于同一个账号就正好——")
-        print("  团队密钥对整个 Team 下所有 App 通用，不必重新建。")
-        print()
         print("  确认没问题就去掉 --check 再跑一次，会开始签证书。")
         print()
         return
 
-    # ---- 2. 本地生成私钥和 CSR
-    step(2, total, "本地生成私钥和 CSR")
+    # ---- 2. 本地生成（或确定性派生）私钥和 CSR
+    step(2, total, "准备 RSA-2048 私钥和 CSR" + ("（--derive-key 确定性派生）" if args.derive_key else ""))
     key_path = os.path.join(out, "distribution.key")
     csr_path = os.path.join(out, "distribution.certSigningRequest")
     cer_path = os.path.join(out, "distribution.cer")
@@ -635,11 +1229,8 @@ def main():
 
     cert_id = None
     p12_password = ""
-    reuse = (not args.force) and os.path.exists(key_path) and os.path.exists(p12_path)
+    reuse = (not args.force) and (not args.derive_key) and os.path.exists(key_path) and os.path.exists(p12_path)
 
-    # --reuse-cert：搬一套现成的私钥+证书进来，跳过签发。
-    # 理由：发布证书是 Team 级的，一张能签这个 Team 下所有 App；
-    # 而 Apple 只给 2 张名额，能复用就不该重签。
     if args.reuse_cert and not reuse:
         from cryptography import x509 as _x509
         from cryptography.hazmat.primitives import serialization as _ser
@@ -651,8 +1242,7 @@ def main():
             if not os.path.exists(p_):
                 die(
                     "复用目录里缺文件：" + p_,
-                    "这个目录要同时有 distribution.key 和 distribution.cer。\n"
-                    "叫别的名字也行，改过来即可——必须是这一对。",
+                    "这个目录要同时有 distribution.key 和 distribution.cer。",
                 )
 
         with open(src_key, "rb") as f:
@@ -682,8 +1272,6 @@ def main():
                 "去掉 --reuse-cert，让脚本重新签一张。",
             )
 
-        import datetime as _dt
-
         cer_der = _cert.public_bytes(_ser.Encoding.DER)
         with open(key_path, "wb") as f:
             f.write(_key_pem)
@@ -699,6 +1287,8 @@ def main():
         try:
             _ou = _cert.subject.get_attributes_for_oid(_x509.oid.NameOID.ORGANIZATIONAL_UNIT_NAME)[0].value
             info("Team ID：" + _ou)
+            if not team_id and _ou:
+                team_id = _ou
         except Exception:
             pass
         _end = getattr(_cert, "not_valid_after_utc", None)
@@ -718,15 +1308,12 @@ def main():
         if not p12_password:
             ok("cert/ 里已有证书和私钥，跳过重新签发")
             info("（想强制重签就加 --force）")
-            # 复用模式下密码无从得知，让用户从上次的 secrets.txt 里读
             sec_path = os.path.join(out, "secrets.txt")
             if os.path.exists(sec_path):
                 with open(sec_path, encoding="utf-8") as f:
                     for line in f:
                         if line.startswith("IOS_CERT_PASSWORD="):
                             p12_password = line.split("=", 1)[1].strip()
-        # 描述文件必须绑定「本地私钥对应的那张证书」的 id，
-        # 随便挑一张会让打包时签名对不上。所以上一轮跑完时把 id 存了下来。
         cid_path = os.path.join(out, "cert-id.txt")
         if os.path.exists(cid_path):
             with open(cid_path, encoding="utf-8") as f:
@@ -734,111 +1321,102 @@ def main():
             if cert_id:
                 info("复用上次的证书 ID: " + cert_id)
     else:
-        key, key_pem, csr_pem = gen_key_and_csr(APP_NAME)
+        if args.derive_key:
+            key, key_pem, csr_pem = derive_key_and_csr(args.p8, APP_NAME)
+            ok("已从 .p8 确定性派生固定 2048 位 RSA 私钥（HMAC-DRBG/SHA-256）")
+        else:
+            key, key_pem, csr_pem = gen_key_and_csr(APP_NAME)
+            ok("私钥 " + os.path.basename(key_path) + " 已生成（2048 位 RSA）")
+
         with open(key_path, "wb") as f:
             f.write(key_pem)
         with open(csr_path, "wb") as f:
             f.write(csr_pem)
-        ok("私钥 " + os.path.basename(key_path) + " 已生成（2048 位 RSA）")
         ok("CSR " + os.path.basename(csr_path) + " 已生成")
 
-        # ---- 3. 让 Apple 签证书
-        step(3, total, "上传 CSR，让 Apple 签成发布证书")
-        csr_b64 = base64.b64encode(csr_pem).decode("ascii")
-        body = {
-            "data": {
-                "type": "certificates",
-                "attributes": {
-                    "certificateType": "DISTRIBUTION",
-                    "csrContent": csr_b64,
-                },
+        cer_der = None
+        if args.derive_key and not args.force:
+            step(3, total, "查询线上是否已有匹配派生公钥的发布证书")
+            matched_id, matched_der, matched_cert = find_matching_remote_cert(token, key.public_key())
+            if matched_id and matched_der:
+                cert_id = matched_id
+                cer_der = matched_der
+                with open(cer_path, "wb") as f:
+                    f.write(cer_der)
+                with open(os.path.join(out, "cert-id.txt"), "w", encoding="utf-8") as f:
+                    f.write(cert_id)
+                ok("命中并复用线上已有 Apple Distribution 证书（0 新占证书名额）：ID=" + cert_id)
+                try:
+                    from cryptography import x509 as _x509
+                    _ou = matched_cert.subject.get_attributes_for_oid(
+                        _x509.oid.NameOID.ORGANIZATIONAL_UNIT_NAME
+                    )[0].value
+                    if not team_id and _ou:
+                        team_id = _ou
+                except Exception:
+                    pass
+
+        if cer_der is None:
+            # ---- 3. 让 Apple 签证书
+            step(3, total, "上传 CSR，让 Apple 签成发布证书")
+            csr_b64 = base64.b64encode(csr_pem).decode("ascii")
+            body = {
+                "data": {
+                    "type": "certificates",
+                    "attributes": {
+                        "certificateType": "DISTRIBUTION",
+                        "csrContent": csr_b64,
+                    },
+                }
             }
-        }
-        status, payload = api("POST", "/v1/certificates", token, body)
+            status, payload = api("POST", "/v1/certificates", token, body)
 
-        if status == 409:
-            st2, p2 = api("GET", "/v1/certificates?filter[certificateType]=DISTRIBUTION&limit=200", token)
-            names = []
-            for it in (p2.get("data") or []):
-                names.append((it.get("attributes") or {}).get("name") or it.get("id"))
-            die(
-                "证书数量到上限了（Apple 一般只给 2 张发布证书）",
-                "已存在的证书：\n  " + ("\n  ".join(names) if names else "（读不到列表）") + "\n\n"
-                "去后台吊销一张不用的：\n"
-                "  developer.apple.com/account -> Certificates, Identifiers & Profiles\n"
-                "  -> Certificates -> 勾选旧的 Distribution 证书 -> Revoke\n\n"
-                "注意：吊销会让正在用那张证书的 App 失效，但已经上架的 App 不受影响。",
-            )
-        if status not in (200, 201):
-            die("签发证书失败（HTTP " + str(status) + "）", api_err(payload))
+            if status == 409:
+                st2, p2 = api("GET", "/v1/certificates?filter[certificateType]=DISTRIBUTION&limit=200", token)
+                names = []
+                for it in (p2.get("data") or []):
+                    names.append((it.get("attributes") or {}).get("name") or it.get("id"))
+                die(
+                    "证书数量到上限了（Apple 一般只给 2 张发布证书）",
+                    "已存在的证书：\n  " + ("\n  ".join(names) if names else "（读不到列表）") + "\n\n"
+                    "建议优先用 `--reuse-cert` 指向已有项目的 cert/，或统一用 `--derive-key`。\n"
+                    "若旧私钥已彻底丢失，去后台吊销一张不用的：\n"
+                    "  developer.apple.com/account -> Certificates -> 勾选旧的 Distribution 证书 -> Revoke",
+                )
+            if status not in (200, 201):
+                die("签发证书失败（HTTP " + str(status) + "）", api_err(payload))
 
-        cert = payload.get("data") or {}
-        cert_id = cert.get("id")
-        content = (cert.get("attributes") or {}).get("certificateContent")
-        if not content:
-            die("Apple 返回里没有证书内容，可能是 API 版本变动。", json.dumps(payload)[:600])
-        cer_der = base64.b64decode(content)
-        with open(cer_path, "wb") as f:
-            f.write(cer_der)
-        ok("证书已签发并保存 " + os.path.basename(cer_path))
-        if cert_id:
-            with open(os.path.join(out, "cert-id.txt"), "w", encoding="utf-8") as f:
-                f.write(cert_id)
+            cert = payload.get("data") or {}
+            cert_id = cert.get("id")
+            content = (cert.get("attributes") or {}).get("certificateContent")
+            if not content:
+                die("Apple 返回里没有证书内容，可能是 API 版本变动。", json.dumps(payload)[:600])
+            cer_der = base64.b64decode(content)
+            with open(cer_path, "wb") as f:
+                f.write(cer_der)
+            ok("证书已签发并保存 " + os.path.basename(cer_path))
+            if cert_id:
+                with open(os.path.join(out, "cert-id.txt"), "w", encoding="utf-8") as f:
+                    f.write(cert_id)
 
         # ---- 4. 合成 p12
         step(4, total, "合成 .p12（CI 导入用）")
-        p12_password = rand_password()
+        # 若已有 secrets.txt 密码且未 --force，复用既有密码减少仓库 secrets 抖动；否则新生成
+        sec_existing = os.path.join(out, "secrets.txt")
+        if os.path.exists(sec_existing) and not args.force:
+            with open(sec_existing, encoding="utf-8") as f:
+                for line in f:
+                    if line.startswith("IOS_CERT_PASSWORD="):
+                        p12_password = line.split("=", 1)[1].strip()
+        if not p12_password:
+            p12_password = rand_password()
         p12_bytes = build_p12(key, cer_der, p12_password)
         with open(p12_path, "wb") as f:
             f.write(p12_bytes)
-        ok(".p12 已生成（密码自动生成，见最后输出）")
+        ok(".p12 已生成（密码见最后输出）")
 
-    # ---- 5. Bundle ID
-    step(5, total, "准备 Bundle ID: " + args.bundle_id)
-    status, payload = api(
-        "GET", "/v1/bundleIds?filter[identifier]=" + args.bundle_id, token
-    )
-    bundle_id = None
-    if status == 200:
-        for it in (payload.get("data") or []):
-            if (it.get("attributes") or {}).get("identifier") == args.bundle_id:
-                bundle_id = it.get("id")
-                if not team_id:
-                    team_id = (it.get("attributes") or {}).get("seedId") or ""
-                break
-
-    if bundle_id:
-        ok("已存在，直接复用")
-    else:
-        body = {
-            "data": {
-                "type": "bundleIds",
-                "attributes": {
-                    "identifier": args.bundle_id,
-                    "name": APP_NAME,
-                    "platform": "UNIVERSAL",
-                },
-            }
-        }
-        status, payload = api("POST", "/v1/bundleIds", token, body)
-        if status not in (200, 201):
-            # 老接口只认 IOS，回退一次
-            body["data"]["attributes"]["platform"] = "IOS"
-            status, payload = api("POST", "/v1/bundleIds", token, body)
-        if status not in (200, 201):
-            die("建 Bundle ID 失败（HTTP " + str(status) + "）", api_err(payload))
-        bundle_id = (payload.get("data") or {}).get("id")
-        if not team_id:
-            team_id = ((payload.get("data") or {}).get("attributes") or {}).get("seedId") or ""
-        ok("已创建")
-
-    # ---- 6. 描述文件
-    step(6, total, "准备描述文件: " + args.profile)
-
-    # 证书 id 复用模式下去查一下当前 Distribution 证书里最新的那张
+    # 匹配 cert_id（复用模式下若没有 cert-id.txt）
     if not cert_id:
-        # 没有存档的 id，就用本地 .cer 的 DER 内容和 Apple 上的证书逐一比对，
-        # 找出「和本地私钥配对」的那一张。随便挑一张会导致签名对不上。
         local_der = None
         if os.path.exists(cer_path):
             with open(cer_path, "rb") as f:
@@ -852,7 +1430,6 @@ def main():
                 if c and local_der and base64.b64decode(c) == local_der:
                     cert_id = it.get("id")
                     info("按证书内容匹配到本地私钥对应的那张")
-                    # 存下来，下次就不用再扫一遍列表了
                     try:
                         with open(os.path.join(out, "cert-id.txt"), "w", encoding="utf-8") as f:
                             f.write(cert_id)
@@ -863,53 +1440,52 @@ def main():
         die(
             "找不到和本地私钥配对的发布证书。",
             "cert/ 里的私钥和 Apple 上的证书对不上，说明私钥被删过或证书被吊销过。\n"
-            "加 --force 重跑一次，会重新签一张（可能会占用证书名额，必要时先去后台吊销旧的）。",
+            "加 --force 重跑一次，或使用 --derive-key。",
         )
 
-    # 同名 profile 先删掉，保证幂等
-    status, payload = api("GET", "/v1/profiles?filter[name]=" + urllib.parse.quote(args.profile) + "&limit=200", token)
-    if status == 200:
-        for it in (payload.get("data") or []):
-            if (it.get("attributes") or {}).get("name") == args.profile:
-                api("DELETE", "/v1/profiles/" + it.get("id"), token)
-                info("清掉同名的旧描述文件")
+    # ---- 5 & 6. Bundle ID + 描述文件
+    step(5, total, "准备 Bundle ID: " + args.bundle_id)
+    step(6, total, "准备描述文件: " + args.profile)
+    try:
+        res = provision_bundle_and_profile(token, args.bundle_id, APP_NAME, args.profile, cert_id)
+    except RuntimeError as e:
+        die(str(e))
 
-    body = {
-        "data": {
-            "type": "profiles",
-            "attributes": {
-                "name": args.profile,
-                "profileType": "IOS_APP_STORE",
-            },
-            "relationships": {
-                "bundleId": {"data": {"type": "bundleIds", "id": bundle_id}},
-                "certificates": {"data": [{"type": "certificates", "id": cert_id}]},
-            },
-        }
-    }
-    status, payload = api("POST", "/v1/profiles", token, body)
-    if status not in (200, 201):
-        die("建描述文件失败（HTTP " + str(status) + "）", api_err(payload))
+    if not team_id and res.get("team_id"):
+        team_id = res["team_id"]
 
-    prof = payload.get("data") or {}
-    content = (prof.get("attributes") or {}).get("profileContent")
-    if not content:
-        die("Apple 返回里没有描述文件内容。", json.dumps(payload)[:600])
+    prof_bytes = res["profile_bytes"]
     prof_path = os.path.join(out, "distribution.mobileprovision")
     with open(prof_path, "wb") as f:
-        f.write(base64.b64decode(content))
-    ok("描述文件已保存 " + os.path.basename(prof_path))
+        f.write(prof_bytes)
+
+    # 同时按 bundle_id 归档一份到 cert/profiles/<bundle_id>.mobileprovision
+    profiles_dir = os.path.join(out, "profiles")
+    os.makedirs(profiles_dir, exist_ok=True)
+    with open(os.path.join(profiles_dir, args.bundle_id + ".mobileprovision"), "wb") as f:
+        f.write(prof_bytes)
+
+    try:
+        p_info = parse_mobileprovision(prof_bytes)
+        if not team_id and p_info.get("teamId"):
+            team_id = p_info["teamId"]
+        ok(f"描述文件已保存 {os.path.basename(prof_path)}（UUID: {p_info.get('uuid') or '?'}）")
+    except Exception:
+        ok("描述文件已保存 " + os.path.basename(prof_path))
 
     # ---- 汇总
     if not team_id:
         team_id = "<去 developer.apple.com/account 右上角看 Team ID>"
 
+    def b64_of_bytes(raw):
+        return base64.b64encode(raw).decode("ascii")
+
     def b64_of(path):
         with open(path, "rb") as f:
-            return base64.b64encode(f.read()).decode("ascii")
+            return b64_of_bytes(f.read())
 
-    # 名字必须和 .github/workflows/ios.yml 里 secrets.XXX 完全一致，
-    # 差一个字 CI 就会读成空值，然后在签名那步报一句看不懂的错。
+    p8_norm_bytes = read_p8_pem_bytes(os.path.abspath(args.p8))
+
     short = [
         ("APPLE_TEAM_ID", team_id),
         ("ASC_KEY_ID", args.key_id),
@@ -918,7 +1494,7 @@ def main():
         ("IOS_PROFILE_NAME", args.profile),
     ]
     long_vals = [
-        ("ASC_KEY_CONTENT", b64_of(os.path.abspath(args.p8)), "AuthKey .p8 的 base64"),
+        ("ASC_KEY_CONTENT", b64_of_bytes(p8_norm_bytes), "AuthKey .p8 的 base64"),
         ("IOS_CERT_P12_BASE64", b64_of(p12_path), "distribution.p12 的 base64"),
         ("IOS_PROFILE_BASE64", b64_of(prof_path), "distribution.mobileprovision 的 base64"),
     ]
@@ -939,11 +1515,11 @@ def main():
     print("  " + "=" * 54)
     print()
     print("  产物都在：" + out)
-    print("    distribution.key          私钥（别外传）")
-    print("    distribution.cer          Apple 签发的证书")
-    print("    distribution.p12          CI 导入用的打包证书")
+    print("    distribution.key              私钥（别外传）")
+    print("    distribution.cer              Apple 签发的证书")
+    print("    distribution.p12              CI 导入用的打包证书")
     print("    distribution.mobileprovision  描述文件")
-    print("    secrets.txt               8 个 Secret 的成品，可直接粘贴")
+    print("    secrets.txt                   GitHub Secrets 成品")
     print()
     print("  短值（可以直接抄）：")
     print("  " + "-" * 54)
@@ -955,7 +1531,7 @@ def main():
     for k, v, desc in long_vals:
         print("    " + k + "  <- " + desc + "，" + str(len(v)) + " 字符")
     print()
-    print("  这 8 条已经全部写进下面的文件，打开复制粘贴即可：")
+    print("  已全部写进下面的文件：")
     print("    " + sec_path)
     print()
     repo = detect_repo()
@@ -967,8 +1543,4 @@ def main():
 
 
 if __name__ == "__main__":
-    try:
-        import urllib.parse  # noqa: F401
-    except Exception:
-        pass
     main()

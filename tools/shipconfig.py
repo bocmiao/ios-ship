@@ -15,10 +15,11 @@
 
 1. 命令行参数（`--bundle-id` 之类，临时覆盖用）
 2. `ship.config.json`（项目根目录，显式声明）
-3. 从 `project.yml` 推断（XcodeGen 工程里这些都写着，没必要重复填）
-4. 内置默认值 / 报错
+3. 从 `project.yml` 推断（XcodeGen 工程）
+4. 从现成 `*.xcodeproj/project.pbxproj` 推断（原生 Xcode / Capacitor / Flutter / React Native）
+5. 内置默认值 / 报错
 
-绝大多数情况只需要第 3 条——工程里已经有 BUNDLE ID 和 scheme 名了。
+绝大多数情况只需要第 3 或第 4 条——工程里已经有 BUNDLE ID 和 scheme 名了。
 
 ## ship.config.json 长什么样
 
@@ -46,6 +47,7 @@
 import json
 import plistlib
 import re
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 CONFIG_NAME = "ship.config.json"
@@ -61,10 +63,30 @@ DEFAULTS = {
     "testflightDescription": None,
     "testflightWhatsNew": None,
     "extensions": None,
+    "appGroups": None,
+    "icloudContainers": None,
+    "xcodeproj": None,
+    "xcworkspace": None,
+    "marketingVersion": None,
+    "buildNumber": None,
 }
 
 # 这些缺了就没法跑
 REQUIRED = ("bundleId", "scheme")
+
+# 扩展 / Watch 目标的 productType 集合
+_APP_PRODUCT_TYPES = (
+    "com.apple.product-type.application",
+)
+_EXTENSION_PRODUCT_TYPES = (
+    "com.apple.product-type.app-extension",
+    "com.apple.product-type.app-extension.widgets-extension",
+    "com.apple.product-type.app-extension.intents-service",
+    "com.apple.product-type.app-extension.messages",
+    "com.apple.product-type.extensionkit-extension",
+    "com.apple.product-type.application.watchapp2",
+    "com.apple.product-type.watchkit2-extension",
+)
 
 
 def _read_json(path):
@@ -76,7 +98,7 @@ def _read_json(path):
 
 
 def _strip_scalar(val):
-    """剥掉 YAML 标量两侧的空白、行尾注释与引号。"""
+    """剥掉 YAML / pbxproj 标量两侧的空白、行尾注释与引号。"""
     val = re.sub(r"\s+#.*$", "", val.strip())
     if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
         return val[1:-1].strip()
@@ -127,23 +149,41 @@ def _split_target_blocks(txt):
     return blocks
 
 
-def _extract_app_groups(block, ios_dir):
-    """提取单个 target 的 com.apple.security.application-groups 列表。
-
-    兼容三种常见写法：
-      1. project.yml 内联列表（多行 `- group.xxx`）
-      2. project.yml 行内数组（`[group.xxx, group.yyy]`）
-      3. 引用外部 .entitlements XML plist（`entitlements.path` 或 `CODE_SIGN_ENTITLEMENTS`）
-    """
+def _read_entitlements_plist(ent_file):
+    """从 .entitlements XML plist 提取 (app_groups, icloud_containers)。"""
     groups = []
+    icloud = []
+    if not ent_file or not Path(ent_file).is_file():
+        return groups, icloud
+    try:
+        pl = plistlib.loads(Path(ent_file).read_bytes())
+    except Exception:
+        return groups, icloud
+    if not isinstance(pl, dict):
+        return groups, icloud
 
-    def _add(g):
-        g = _strip_scalar(g)
-        if g and g not in groups:
-            groups.append(g)
+    for g in (pl.get("com.apple.security.application-groups") or []):
+        if isinstance(g, str) and g.strip() and g.strip() not in groups:
+            groups.append(g.strip())
 
-    for m in re.finditer(r"^[ \t]*com\.apple\.security\.application-groups:[ \t]*(.*)$",
-                         block, re.M):
+    for key in ("com.apple.developer.icloud-container-identifiers",
+                "com.apple.developer.ubiquity-container-identifiers"):
+        for c in (pl.get(key) or []):
+            if isinstance(c, str) and c.strip() and c.strip() not in icloud:
+                icloud.append(c.strip())
+    return groups, icloud
+
+
+def _extract_yaml_string_list(block, key_regex):
+    """从 project.yml target 块提取指定键的字符串列表。"""
+    items = []
+
+    def _add(v):
+        v = _strip_scalar(v)
+        if v and v not in items:
+            items.append(v)
+
+    for m in re.finditer(rf"^[ \t]*{key_regex}:[ \t]*(.*)$", block, re.M):
         tail = m.group(1).strip()
         if tail.startswith("[") and "]" in tail:
             inner = tail[1:tail.index("]")]
@@ -152,7 +192,6 @@ def _extract_app_groups(block, ios_dir):
         elif tail and not tail.startswith("#"):
             _add(tail)
         else:
-            # 读取紧随其后的 `- group.xxx` 列表项
             rest = block[m.end():].splitlines()
             for ln in rest:
                 if not ln.strip() or ln.lstrip().startswith("#"):
@@ -162,8 +201,17 @@ def _extract_app_groups(block, ios_dir):
                     _add(item_m.group(1))
                 else:
                     break
+    return items
 
-    # 外部 .entitlements 文件兜底
+
+def _extract_target_entitlements(block, ios_dir):
+    """提取 project.yml target 的 (app_groups, icloud_containers)。"""
+    groups = _extract_yaml_string_list(block, r"com\.apple\.security\.application-groups")
+    icloud = _extract_yaml_string_list(
+        block,
+        r"com\.apple\.developer\.(?:icloud-container-identifiers|ubiquity-container-identifiers)",
+    )
+
     ent_paths = []
     m_ent = re.search(r"^[ \t]*entitlements:\s*\n(?:[ \t]+.*\n)*?[ \t]+path:\s*([^\s#]+)",
                       block, re.M)
@@ -174,26 +222,41 @@ def _extract_app_groups(block, ios_dir):
         ent_paths.append(_strip_scalar(m_cs.group(1)))
 
     for rel in ent_paths:
-        ent_file = Path(ios_dir) / rel
-        if ent_file.is_file():
-            try:
-                pl = plistlib.loads(ent_file.read_bytes())
-                for g in (pl.get("com.apple.security.application-groups") or []):
-                    if isinstance(g, str):
-                        _add(g)
-            except Exception:
-                pass
+        f_groups, f_icloud = _read_entitlements_plist(Path(ios_dir) / rel)
+        for g in f_groups:
+            if g not in groups:
+                groups.append(g)
+        for c in f_icloud:
+            if c not in icloud:
+                icloud.append(c)
 
+    return groups, icloud
+
+
+def _extract_app_groups(block, ios_dir):
+    """提取单个 target 的 com.apple.security.application-groups 列表。"""
+    groups, _ = _extract_target_entitlements(block, ios_dir)
     return groups
+
+
+def _is_extension_type(t_type):
+    if not t_type:
+        return False
+    if t_type in ("app-extension", "watchapp2", "watchkit2-extension"):
+        return True
+    if t_type in _EXTENSION_PRODUCT_TYPES:
+        return True
+    return (t_type.endswith(".app-extension")
+            or ".app-extension." in t_type
+            or t_type.endswith(".watchapp2")
+            or t_type.endswith(".watchkit2-extension"))
 
 
 def _infer_from_project_yml(ios_dir):
     """从 XcodeGen 的 project.yml 里把能推断的都推断出来。
 
-    这里用正则与缩进分块而不是解析 YAML，因为不引入额外依赖——
-    project.yml 只是我们自己的配置文件，格式稳定。
-    同时识别多 target 工程里的 app-extension（WidgetKit / ShareExtension 等）
-    及其 PRODUCT_BUNDLE_IDENTIFIER 与 App Groups。
+    同时识别多 target 工程里的 app-extension / watchapp2
+    及其 PRODUCT_BUNDLE_IDENTIFIER、App Groups 与 iCloud 容器。
     """
     p = Path(ios_dir) / "project.yml"
     if not p.exists():
@@ -213,15 +276,15 @@ def _infer_from_project_yml(ios_dir):
         m_type = re.search(r"^\s*type:\s*([^\s#]+)", block, re.M)
         t_type = _strip_scalar(m_type.group(1)) if m_type else ""
 
-        if not app_block and (t_type == "application" or t_type.endswith(".application")):
+        if not app_block and (t_type == "application" or t_type == "com.apple.product-type.application"):
             app_block = block
             app_target_name = t_name
-        elif t_type == "app-extension" or t_type.endswith(".app-extension"):
+        elif _is_extension_type(t_type):
             m_bid = re.search(r"PRODUCT_BUNDLE_IDENTIFIER:\s*([^\s#]+)", block)
             ext_bid = _expand_prefix(_strip_scalar(m_bid.group(1)), prefix) if m_bid else ""
             m_pt = re.search(r"NSExtensionPointIdentifier:\s*([^\s#]+)", block)
             ext_pt = _strip_scalar(m_pt.group(1)) if m_pt else ""
-            ext_groups = _extract_app_groups(block, ios_dir)
+            ext_groups, ext_icloud = _extract_target_entitlements(block, ios_dir)
 
             ext_info = {
                 "name": t_name,
@@ -229,8 +292,12 @@ def _infer_from_project_yml(ios_dir):
                 "profileName": f"{t_name} AppStore",
                 "appGroups": ext_groups,
             }
+            if ext_icloud:
+                ext_info["icloudContainers"] = ext_icloud
             if ext_pt:
                 ext_info["extensionPoint"] = ext_pt
+            if "watch" in t_type:
+                ext_info["productType"] = t_type
             extensions.append(ext_info)
 
     if not app_block and target_blocks:
@@ -245,9 +312,7 @@ def _infer_from_project_yml(ios_dir):
     elif app_target_name:
         out["scheme"] = app_target_name
 
-    # xcodeDir 是**源码目录**，不是 target 名——两者经常不同名。
-    # （模板里 target 叫 MyApp，但源码放在 App/ 下。）
-    # 优先从主 application target 的 sources 取，避免排在前面的扩展 target 抢走。
+    # xcodeDir 是源码目录，优先从主 application target 的 sources 取
     m = re.search(r"sources:\s*\n\s*-\s*path:\s*([^\s#]+)", primary_txt)
     if not m:
         m = re.search(r"sources:\s*\n\s*-\s*path:\s*([^\s#]+)", txt)
@@ -274,17 +339,760 @@ def _infer_from_project_yml(ios_dir):
     if m:
         out["teamId"] = m.group(1)
 
+    m_mv = re.search(r'MARKETING_VERSION:\s*"?([\w.\-]+)"?', primary_txt) or re.search(
+        r'MARKETING_VERSION:\s*"?([\w.\-]+)"?', txt
+    )
+    if m_mv:
+        out["marketingVersion"] = m_mv.group(1)
+
+    m_bv = re.search(r'CURRENT_PROJECT_VERSION:\s*"?(\d+)"?', primary_txt) or re.search(
+        r'CURRENT_PROJECT_VERSION:\s*"?(\d+)"?', txt
+    )
+    if m_bv:
+        out["buildNumber"] = int(m_bv.group(1))
+
+    app_groups, app_icloud = _extract_target_entitlements(primary_txt, ios_dir)
+    if app_groups:
+        out["appGroups"] = app_groups
+    if app_icloud:
+        out["icloudContainers"] = app_icloud
+
     if extensions:
         out["extensions"] = extensions
 
     return out
 
 
+# ------------------------------------------------------------------ 原生 .xcodeproj 解析
+
+def find_xcodeproj(search_dir):
+    """在常见跨端与原生目录层级中定位主 *.xcodeproj（排除 Pods.xcodeproj）。
+
+    扫描优先级：
+      1. <search_dir>/*.xcodeproj（原生 iOS 工程根目录）
+      2. <search_dir>/ios/*.xcodeproj（Flutter Runner.xcodeproj / React Native）
+      3. <search_dir>/ios/App/*.xcodeproj（Capacitor 标准结构）
+      4. <search_dir>/app/ios/*.xcodeproj 与 <search_dir>/app/ios/App/*.xcodeproj（Capacitor monorepo）
+    """
+    base = Path(search_dir)
+    if not base.is_dir():
+        return None
+    if base.suffix == ".xcodeproj" and (base / "project.pbxproj").is_file():
+        return base
+
+    search_tiers = [
+        base,
+        base / "ios",
+        base / "ios" / "App",
+        base / "app" / "ios",
+        base / "app" / "ios" / "App",
+    ]
+    for tier in search_tiers:
+        if not tier.is_dir():
+            continue
+        cands = sorted(
+            p for p in tier.glob("*.xcodeproj")
+            if p.is_dir()
+            and p.name.lower() != "pods.xcodeproj"
+            and (p / "project.pbxproj").is_file()
+        )
+        if cands:
+            # 若同目录既有 Runner.xcodeproj / App.xcodeproj 又有别的辅助工程，优先常见主工程名
+            for preferred in ("App.xcodeproj", "Runner.xcodeproj"):
+                for c in cands:
+                    if c.name == preferred:
+                        return c
+            return cands[0]
+    return None
+
+
+def _unquote_pbx(val):
+    """去掉 pbxproj 标量的首尾引号与转义。"""
+    val = (val or "").strip()
+    if val.endswith(";"):
+        val = val[:-1].strip()
+    val = re.sub(r"/\*.*?\*/", "", val).strip()
+    if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+        val = val[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+    return val.strip()
+
+
+def _iter_pbx_objects(section_txt):
+    """用括号配对遍历 pbxproj 某个 section 内的顶层 `ID /* comment */ = { ... };` 对象。"""
+    header_re = re.compile(r"^\s*([A-Za-z0-9_.\-]+)(?:\s*/\*.*?\*/)?\s*=\s*\{", re.M)
+    pos = 0
+    n = len(section_txt)
+    while pos < n:
+        m = header_re.search(section_txt, pos)
+        if not m:
+            break
+        obj_id = m.group(1)
+        brace_start = m.end() - 1
+        depth = 0
+        in_str = False
+        esc = False
+        i = brace_start
+        while i < n:
+            ch = section_txt[i]
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+            else:
+                if ch == '"':
+                    in_str = True
+                elif ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        body = section_txt[brace_start + 1:i]
+                        yield obj_id, body
+                        pos = i + 1
+                        break
+            i += 1
+        else:
+            break
+
+
+def _extract_pbx_section(pbx_txt, isa_name):
+    """截取 `/* Begin <isa_name> section */ ... /* End <isa_name> section */`。"""
+    start_tag = f"/* Begin {isa_name} section */"
+    end_tag = f"/* End {isa_name} section */"
+    s = pbx_txt.find(start_tag)
+    if s < 0:
+        return ""
+    e = pbx_txt.find(end_tag, s)
+    if e < 0:
+        return pbx_txt[s + len(start_tag):]
+    return pbx_txt[s + len(start_tag):e]
+
+
+def _parse_pbx_build_settings(body):
+    """解析 XCBuildConfiguration 对象里的 `buildSettings = { ... };` 键值对。"""
+    m = re.search(r"\bbuildSettings\s*=\s*\{", body)
+    if not m:
+        return {}
+    brace_start = m.end() - 1
+    depth = 0
+    in_str = False
+    esc = False
+    end_idx = len(body)
+    for i in range(brace_start, len(body)):
+        ch = body[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    end_idx = i
+                    break
+    inner = body[brace_start + 1:end_idx]
+    settings = {}
+    # 标量键值：KEY = "value"; 或 KEY = value;
+    for km in re.finditer(
+        r'^\s*("?[A-Za-z0-9_.\[\]=*]+"?)\s*=\s*("(?:\\.|[^"\\])*"|[^;()\n]+)\s*;',
+        inner,
+        re.M,
+    ):
+        k = _unquote_pbx(km.group(1))
+        v = _unquote_pbx(km.group(2))
+        settings[k] = v
+    return settings
+
+
+def _parse_xcconfig_file(path, seen=None):
+    """递归读取 .xcconfig（支持 `#include` / `#include?`）。"""
+    path = Path(path)
+    if seen is None:
+        seen = set()
+    try:
+        real = path.resolve()
+    except Exception:
+        real = path
+    if real in seen or not path.is_file():
+        return {}
+    seen.add(real)
+
+    out = {}
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except Exception:
+        return out
+
+    for raw in lines:
+        # 去掉 // 行注释（注意不要误切 https://，但 xcconfig 配置行一般无 URL 或在引号内）
+        line = re.sub(r"(?<!:)//.*$", "", raw).strip()
+        if not line:
+            continue
+        inc = re.match(r'^#include\??\s+"([^"]+)"', line)
+        if inc:
+            inc_rel = inc.group(1)
+            for cand in (path.parent / inc_rel, path.parent.parent / inc_rel):
+                if cand.is_file():
+                    out.update(_parse_xcconfig_file(cand, seen))
+                    break
+            continue
+        m = re.match(r"^([A-Za-z0-9_]+)(?:\[[^\]]*\])?\s*=\s*(.*)$", line)
+        if m:
+            k = m.group(1).strip()
+            v = m.group(2).strip().rstrip(";").strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in ('"', "'"):
+                v = v[1:-1]
+            out[k] = v
+    return out
+
+
+def _expand_build_vars(val, env):
+    """展开 `$(VAR)` 与 `${VAR}` 占位符（例如 `$(FLUTTER_BUILD_NAME)`、`$(TARGET_NAME)`）。"""
+    if not isinstance(val, str) or "$" not in val:
+        return val
+    cur = val
+    var_re = re.compile(r"\$\(([A-Za-z0-9_]+)(?::[^)]+)?\)|\$\{([A-Za-z0-9_]+)(?::[^}]+)?\}")
+    for _ in range(4):
+        def _repl(m):
+            key = m.group(1) or m.group(2)
+            if key in env and env[key] != cur:
+                return str(env[key])
+            return m.group(0)
+        nxt = var_re.sub(_repl, cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    return cur
+
+
+def _resolve_pbx_file_paths(pbx_txt, proj_root):
+    """建立 PBXFileReference id -> Path 映射，用于在磁碟上定位 .xcconfig / Info.plist / .entitlements。"""
+    sec = _extract_pbx_section(pbx_txt, "PBXFileReference")
+    if not sec:
+        sec = pbx_txt
+    refs = {}
+    for obj_id, body in _iter_pbx_objects(sec):
+        m_path = re.search(r'\bpath\s*=\s*("(?:\\.|[^"\\])*"|[^;\n]+)\s*;', body)
+        if m_path:
+            refs[obj_id] = _unquote_pbx(m_path.group(1))
+
+    # 同时扫描 proj_root 下实际存在的文件，按文件名兜底（PBXGroup 经常带多级相对 path）
+    by_name = {}
+    try:
+        for p in proj_root.rglob("*"):
+            if not p.is_file():
+                continue
+            parts_low = {pt.lower() for pt in p.parts}
+            if parts_low & {"pods", "build", "deriveddata", ".git", "node_modules"}:
+                continue
+            if p.suffix in (".xcconfig", ".plist", ".entitlements"):
+                by_name.setdefault(p.name, []).append(p)
+    except Exception:
+        pass
+
+    resolved = {}
+    for obj_id, rel in refs.items():
+        direct = proj_root / rel
+        if direct.is_file():
+            resolved[obj_id] = direct
+            continue
+        name = Path(rel).name
+        hits = by_name.get(name) or []
+        if len(hits) == 1:
+            resolved[obj_id] = hits[0]
+        elif hits:
+            # 选路径尾部最匹配的
+            norm_rel = rel.replace("\\", "/").lstrip("./")
+            matched = [h for h in hits if h.as_posix().endswith(norm_rel)]
+            resolved[obj_id] = matched[0] if matched else hits[0]
+    return resolved, by_name
+
+
+def _detect_xcscheme(xcodeproj, workspace, primary_target_name):
+    """从 xcshareddata/xcschemes/*.xcscheme 提取与主应用关联的 scheme 名。"""
+    scheme_dirs = []
+    if workspace and Path(workspace).is_dir():
+        scheme_dirs.append(Path(workspace) / "xcshareddata" / "xcschemes")
+    scheme_dirs.append(Path(xcodeproj) / "xcshareddata" / "xcschemes")
+
+    # xcuserdata 仅在没有 shared scheme 时做兜底
+    user_dirs = list((Path(xcodeproj) / "xcuserdata").glob("*/xcschemes")) if (Path(xcodeproj) / "xcuserdata").is_dir() else []
+
+    for dirs in (scheme_dirs, user_dirs):
+        candidates = []
+        for d in dirs:
+            if d.is_dir():
+                for f in sorted(d.glob("*.xcscheme")):
+                    if not f.name.startswith("Pods-"):
+                        candidates.append(f)
+        if not candidates:
+            continue
+
+        # 优先选 BuildAction 里包含主 target 的 scheme
+        if primary_target_name:
+            for f in candidates:
+                if f.stem == primary_target_name:
+                    return f.stem
+            for f in candidates:
+                try:
+                    root = ET.fromstring(f.read_text(encoding="utf-8", errors="replace"))
+                    for ref in root.iter("BuildableReference"):
+                        bp_name = ref.attrib.get("BlueprintName", "")
+                        b_name = ref.attrib.get("BuildableName", "")
+                        if bp_name == primary_target_name or b_name == f"{primary_target_name}.app":
+                            return f.stem
+                except Exception:
+                    pass
+        return candidates[0].stem
+
+    return primary_target_name or Path(xcodeproj).stem
+
+
+def _read_info_plist(plist_path, env):
+    """读取 Info.plist 的常用字段并展开构建变量。"""
+    if not plist_path or not Path(plist_path).is_file():
+        return {}
+    try:
+        pl = plistlib.loads(Path(plist_path).read_bytes())
+    except Exception:
+        return {}
+    if not isinstance(pl, dict):
+        return {}
+    out = {}
+    for k in ("CFBundleDisplayName", "CFBundleName", "CFBundleIdentifier",
+              "CFBundleShortVersionString", "CFBundleVersion"):
+        v = pl.get(k)
+        if isinstance(v, str) and v.strip():
+            expanded = _expand_build_vars(v.strip(), env)
+            if "$" not in expanded:
+                out[k] = expanded
+    # NSExtensionPointIdentifier
+    ns_ext = pl.get("NSExtension")
+    if isinstance(ns_ext, dict):
+        pt = ns_ext.get("NSExtensionPointIdentifier")
+        if isinstance(pt, str) and pt.strip():
+            out["NSExtensionPointIdentifier"] = pt.strip()
+    return out
+
+
+def _locate_rel_file(rel_path, proj_root, search_dir, by_name):
+    """把 buildSettings 里的相对路径（INFOPLIST_FILE / CODE_SIGN_ENTITLEMENTS）定位到真实文件。"""
+    if not rel_path:
+        return None
+    clean = rel_path.replace("$(SRCROOT)/", "").replace("${SRCROOT}/", "").replace("$(PROJECT_DIR)/", "").strip()
+    for base in (proj_root, Path(search_dir)):
+        cand = base / clean
+        if cand.is_file():
+            return cand
+    hits = by_name.get(Path(clean).name) or []
+    if len(hits) == 1:
+        return hits[0]
+    norm = clean.replace("\\", "/").lstrip("./")
+    for h in hits:
+        if h.as_posix().endswith(norm):
+            return h
+    return hits[0] if hits else None
+
+
+def _infer_from_xcodeproj(search_dir):
+    """从现成 *.xcodeproj/project.pbxproj（含关联 .xcconfig / .xcscheme / .entitlements）推断完整配置。
+
+    零第三方依赖，支持：
+      - 原生 Xcode 单 Target / 多 Target（Widget / ShareExtension / Watch）工程（如 VIPCARD）
+      - Capacitor 工程（`ios/App/App.xcodeproj` 或 `app/ios/App/App.xcodeproj`，如 shade-lab）
+      - Flutter 工程（`ios/Runner.xcodeproj` + `Flutter/Generated.xcconfig`）
+    """
+    xcodeproj = find_xcodeproj(search_dir)
+    if not xcodeproj:
+        return {}
+
+    search_path = Path(search_dir).resolve()
+    xcodeproj = xcodeproj.resolve()
+    proj_root = xcodeproj.parent
+    pbx_path = xcodeproj / "project.pbxproj"
+    try:
+        pbx_txt = pbx_path.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return {}
+
+    file_refs, by_name = _resolve_pbx_file_paths(pbx_txt, proj_root)
+
+    # 1. 解析所有 XCBuildConfiguration
+    build_configs = {}
+    for cfg_id, body in _iter_pbx_objects(_extract_pbx_section(pbx_txt, "XCBuildConfiguration")):
+        m_name = re.search(r'\bname\s*=\s*("(?:\\.|[^"\\])*"|[^;\n]+)\s*;', body)
+        cfg_name = _unquote_pbx(m_name.group(1)) if m_name else ""
+        m_base = re.search(r"\bbaseConfigurationReference\s*=\s*([A-Za-z0-9_.\-]+)", body)
+        base_ref = m_base.group(1) if m_base else ""
+        base_settings = {}
+        if base_ref and base_ref in file_refs:
+            base_settings = _parse_xcconfig_file(file_refs[base_ref])
+        inline_settings = _parse_pbx_build_settings(body)
+        build_configs[cfg_id] = {
+            "name": cfg_name,
+            "base_settings": base_settings,
+            "settings": inline_settings,
+        }
+
+    # 兜底收集目录里的常见全局 .xcconfig（如 Flutter/Generated.xcconfig）
+    fallback_xcconfig = {}
+    for xc_list in by_name.values():
+        for xc_file in xc_list:
+            if xc_file.suffix == ".xcconfig" and xc_file.name.lower() in (
+                "generated.xcconfig", "release.xcconfig", "common.xcconfig", "base.xcconfig", "shared.xcconfig"
+            ):
+                for k, v in _parse_xcconfig_file(xc_file).items():
+                    fallback_xcconfig.setdefault(k, v)
+
+    # 2. 解析 XCConfigurationList -> [cfg_id, ...]
+    config_lists = {}
+    for list_id, body in _iter_pbx_objects(_extract_pbx_section(pbx_txt, "XCConfigurationList")):
+        m_arr = re.search(r"\bbuildConfigurations\s*=\s*\((.*?)\)\s*;", body, re.S)
+        ids = []
+        if m_arr:
+            for item_m in re.finditer(r"([A-Za-z0-9_.\-]+)(?:\s*/\*.*?\*/)?", m_arr.group(1)):
+                cid = item_m.group(1)
+                if cid in build_configs:
+                    ids.append(cid)
+        config_lists[list_id] = ids
+
+    def _merge_config_list(list_id):
+        """合并某 ConfigurationList 的设置，Release / Profile 优先于 Debug。"""
+        cids = config_lists.get(list_id) or []
+        ordered = sorted(
+            cids,
+            key=lambda cid: (
+                2 if build_configs[cid]["name"].lower() == "release"
+                else (1 if "release" in build_configs[cid]["name"].lower() or build_configs[cid]["name"].lower() == "profile"
+                      else 0)
+            ),
+        )
+        merged = {}
+        for cid in ordered:
+            bc = build_configs[cid]
+            for k, v in bc["base_settings"].items():
+                if v != "":
+                    merged[k] = v
+            for k, v in bc["settings"].items():
+                if v != "":
+                    merged[k] = v
+        return merged
+
+    # 3. Project 级默认 buildSettings
+    project_settings = dict(fallback_xcconfig)
+    for _pid, body in _iter_pbx_objects(_extract_pbx_section(pbx_txt, "PBXProject")):
+        m_cl = re.search(r"\bbuildConfigurationList\s*=\s*([A-Za-z0-9_.\-]+)", body)
+        if m_cl:
+            project_settings.update(_merge_config_list(m_cl.group(1)))
+            break
+
+    # 4. 解析所有 PBXNativeTarget
+    raw_targets = []
+    for tid, body in _iter_pbx_objects(_extract_pbx_section(pbx_txt, "PBXNativeTarget")):
+        m_name = re.search(r'\bname\s*=\s*("(?:\\.|[^"\\])*"|[^;\n]+)\s*;', body)
+        t_name = _unquote_pbx(m_name.group(1)) if m_name else ""
+        m_pt = re.search(r'\bproductType\s*=\s*("(?:\\.|[^"\\])*"|[^;\n]+)\s*;', body)
+        p_type = _unquote_pbx(m_pt.group(1)) if m_pt else ""
+        m_cl = re.search(r"\bbuildConfigurationList\s*=\s*([A-Za-z0-9_.\-]+)", body)
+        cl_id = m_cl.group(1) if m_cl else ""
+
+        env = dict(project_settings)
+        env["TARGET_NAME"] = t_name
+        env.setdefault("PRODUCT_NAME", t_name)
+        env.update(_merge_config_list(cl_id))
+        if env.get("PRODUCT_NAME") in ("$(TARGET_NAME)", "${TARGET_NAME}"):
+            env["PRODUCT_NAME"] = t_name
+
+        # 展开所有环境变量
+        expanded_env = {k: _expand_build_vars(v, env) for k, v in env.items()}
+        raw_targets.append({
+            "id": tid,
+            "name": t_name,
+            "productType": p_type,
+            "settings": expanded_env,
+        })
+
+    # 选主 application target（排除 watchapp2 与测试 bundle）
+    app_target = None
+    ext_targets = []
+    for t in raw_targets:
+        pt = t["productType"]
+        if pt in _APP_PRODUCT_TYPES and app_target is None:
+            app_target = t
+        elif _is_extension_type(pt):
+            ext_targets.append(t)
+
+    if app_target is None and raw_targets:
+        # 兜底：排除 test target 后取第一个
+        non_tests = [t for t in raw_targets if "test" not in t["productType"].lower()]
+        app_target = non_tests[0] if non_tests else raw_targets[0]
+
+    if app_target is None:
+        return {}
+
+    out = {}
+    try:
+        out["xcodeproj"] = xcodeproj.relative_to(search_path).as_posix()
+    except ValueError:
+        out["xcodeproj"] = xcodeproj.as_posix()
+
+    # 检查同级 .xcworkspace（排除 Pods.xcworkspace 与 .xcodeproj 内部的 project.xcworkspace）
+    workspaces = sorted(
+        w for w in proj_root.glob("*.xcworkspace")
+        if w.is_dir() and w.name.lower() != "pods.xcworkspace"
+    )
+    if workspaces:
+        pref_ws = next((w for w in workspaces if w.stem == xcodeproj.stem), workspaces[0])
+        try:
+            out["xcworkspace"] = pref_ws.relative_to(search_path).as_posix()
+        except ValueError:
+            out["xcworkspace"] = pref_ws.as_posix()
+    else:
+        pref_ws = None
+
+    s = app_target["settings"]
+    t_name = app_target["name"]
+
+    info_file = _locate_rel_file(s.get("INFOPLIST_FILE"), proj_root, search_path, by_name)
+    info_pl = _read_info_plist(info_file, s)
+
+    # scheme
+    out["scheme"] = _detect_xcscheme(xcodeproj, pref_ws, t_name)
+
+    # bundleId
+    bid = s.get("PRODUCT_BUNDLE_IDENTIFIER") or info_pl.get("CFBundleIdentifier") or ""
+    if bid and "$" not in bid:
+        out["bundleId"] = bid
+
+    # appName
+    app_name = (
+        s.get("INFOPLIST_KEY_CFBundleDisplayName")
+        or info_pl.get("CFBundleDisplayName")
+        or s.get("INFOPLIST_KEY_CFBundleName")
+        or info_pl.get("CFBundleName")
+        or s.get("PRODUCT_NAME")
+        or t_name
+    )
+    if app_name and "$" not in app_name:
+        out["appName"] = app_name
+
+    # teamId
+    team_id = s.get("DEVELOPMENT_TEAM") or ""
+    if team_id and "$" not in team_id:
+        out["teamId"] = team_id
+
+    # marketingVersion & buildNumber
+    mv = (
+        s.get("MARKETING_VERSION")
+        or info_pl.get("CFBundleShortVersionString")
+        or s.get("FLUTTER_BUILD_NAME")
+        or ""
+    )
+    if mv and "$" not in mv:
+        out["marketingVersion"] = mv
+
+    bv_raw = (
+        s.get("CURRENT_PROJECT_VERSION")
+        or info_pl.get("CFBundleVersion")
+        or s.get("FLUTTER_BUILD_NUMBER")
+        or ""
+    )
+    if bv_raw and re.match(r"^\d+$", str(bv_raw).strip()):
+        out["buildNumber"] = int(str(bv_raw).strip())
+
+    # xcodeDir（用于找 Assets.xcassets/AppIcon.appiconset）
+    xcode_dir = None
+    cands_for_assets = []
+    if info_file:
+        cands_for_assets.append(info_file.parent)
+    cands_for_assets.extend([
+        proj_root / t_name,
+        proj_root / "App",
+        proj_root / "Runner",
+        proj_root,
+    ])
+    for cand in cands_for_assets:
+        if (cand / "Assets.xcassets").is_dir():
+            xcode_dir = cand
+            break
+    if xcode_dir is None:
+        # 在 proj_root 下搜第一个非 Pods 的 Assets.xcassets
+        for ac in sorted(proj_root.rglob("Assets.xcassets")):
+            if ac.is_dir() and "pods" not in {pt.lower() for pt in ac.parts}:
+                xcode_dir = ac.parent
+                break
+    if xcode_dir is None:
+        xcode_dir = (proj_root / t_name) if (proj_root / t_name).is_dir() else proj_root
+
+    try:
+        rel_xdir = xcode_dir.resolve().relative_to(search_path).as_posix()
+        out["xcodeDir"] = rel_xdir if rel_xdir else "."
+    except ValueError:
+        out["xcodeDir"] = xcode_dir.name
+
+    # 主应用 entitlements
+    ent_file = _locate_rel_file(s.get("CODE_SIGN_ENTITLEMENTS"), proj_root, search_path, by_name)
+    app_groups, app_icloud = _read_entitlements_plist(ent_file)
+    if app_groups:
+        out["appGroups"] = app_groups
+    if app_icloud:
+        out["icloudContainers"] = app_icloud
+
+    # 扩展与 Watch targets
+    extensions = []
+    for et in ext_targets:
+        es = et["settings"]
+        ename = et["name"]
+        e_info_file = _locate_rel_file(es.get("INFOPLIST_FILE"), proj_root, search_path, by_name)
+        e_info_pl = _read_info_plist(e_info_file, es)
+        ebid = es.get("PRODUCT_BUNDLE_IDENTIFIER") or e_info_pl.get("CFBundleIdentifier") or ""
+        if "$" in ebid:
+            ebid = ""
+        e_ent_file = _locate_rel_file(es.get("CODE_SIGN_ENTITLEMENTS"), proj_root, search_path, by_name)
+        e_groups, e_icloud = _read_entitlements_plist(e_ent_file)
+        ext_item = {
+            "name": ename,
+            "bundleId": ebid,
+            "profileName": f"{ename} AppStore",
+            "appGroups": e_groups,
+        }
+        if e_icloud:
+            ext_item["icloudContainers"] = e_icloud
+        pt_id = e_info_pl.get("NSExtensionPointIdentifier") or es.get("INFOPLIST_KEY_NSExtensionPointIdentifier")
+        if pt_id:
+            ext_item["extensionPoint"] = pt_id
+        if et["productType"]:
+            ext_item["productType"] = et["productType"]
+        extensions.append(ext_item)
+
+    if extensions:
+        out["extensions"] = extensions
+
+    return out
+
+
+# ------------------------------------------------------------------ 版本读写（同时支持 project.yml 与 .xcodeproj）
+
+def read_project_version_info(ios_dir):
+    """读取项目版本号，返回 (marketing_version, build_number_int, source_label)。
+
+    优先读 project.yml；不存在时回退到 *.xcodeproj/project.pbxproj（及关联 .xcconfig / Info.plist）。
+    """
+    ios_dir = Path(ios_dir)
+    yml = ios_dir / "project.yml"
+    if yml.is_file():
+        txt = yml.read_text(encoding="utf-8", errors="replace")
+        m = re.search(r'MARKETING_VERSION:\s*"?([\w.\-]+)"?', txt)
+        b = re.search(r'CURRENT_PROJECT_VERSION:\s*"?(\d+)"?', txt)
+        return (
+            m.group(1) if m else None,
+            int(b.group(1)) if b else None,
+            "project.yml",
+        )
+
+    info = _infer_from_xcodeproj(ios_dir)
+    if info:
+        src = info.get("xcodeproj") or "project.pbxproj"
+        return info.get("marketingVersion"), info.get("buildNumber"), src
+
+    return None, None, None
+
+
+def bump_project_build_number(ios_dir):
+    """将项目的构建号（CURRENT_PROJECT_VERSION）递增 1。
+
+    返回 (old_int, new_int, [modified_relative_paths])。
+    支持：
+      1. project.yml（同步更新所有同旧号 target，避免主包与内嵌扩展 CFBundleVersion 不一致被拒）
+      2. *.xcodeproj/project.pbxproj（同步更新所有同旧号配置）
+      3. 若 pbxproj 通过 $(FLUTTER_BUILD_NUMBER) 或 .xcconfig 注入构建号，则更新对应 .xcconfig
+    """
+    ios_dir = Path(ios_dir).resolve()
+    yml = ios_dir / "project.yml"
+    if yml.is_file():
+        txt = yml.read_text(encoding="utf-8")
+        m = re.search(r'(CURRENT_PROJECT_VERSION:\s*"?)(\d+)("?)', txt)
+        if not m:
+            raise RuntimeError("project.yml 里没找到 CURRENT_PROJECT_VERSION。")
+        old = int(m.group(2))
+        new = old + 1
+        new_txt = re.sub(
+            rf'(CURRENT_PROJECT_VERSION:\s*"?){old}\b("?)',
+            lambda mm: f"{mm.group(1)}{new}{mm.group(2)}",
+            txt,
+        )
+        yml.write_text(new_txt, encoding="utf-8")
+        return old, new, ["project.yml"]
+
+    xcodeproj = find_xcodeproj(ios_dir)
+    if not xcodeproj:
+        raise RuntimeError("当前目录既没有 project.yml，也没有 *.xcodeproj。")
+
+    xcodeproj = xcodeproj.resolve()
+    pbx_path = xcodeproj / "project.pbxproj"
+    pbx_txt = pbx_path.read_text(encoding="utf-8", errors="replace")
+
+    # 优先取推断出的主应用当前构建号，确保多 target 文件里精准替换该号
+    inferred = _infer_from_xcodeproj(ios_dir)
+    target_old = inferred.get("buildNumber")
+
+    lit_matches = list(re.finditer(r'(\bCURRENT_PROJECT_VERSION\s*=\s*"?)(\d+)("?\s*;)', pbx_txt))
+    if lit_matches:
+        old = target_old if (target_old is not None and any(int(m.group(2)) == target_old for m in lit_matches)) else int(lit_matches[0].group(2))
+        new = old + 1
+        new_pbx = re.sub(
+            rf'(\bCURRENT_PROJECT_VERSION\s*=\s*"?){old}("?\s*;)',
+            lambda mm: f"{mm.group(1)}{new}{mm.group(2)}",
+            pbx_txt,
+        )
+        pbx_path.write_text(new_pbx, encoding="utf-8")
+        try:
+            rel = pbx_path.relative_to(ios_dir).as_posix()
+        except ValueError:
+            rel = pbx_path.as_posix()
+        return old, new, [rel]
+
+    # 回退：检查关联 .xcconfig 里的 CURRENT_PROJECT_VERSION 或 FLUTTER_BUILD_NUMBER
+    for xc in sorted(xcodeproj.parent.rglob("*.xcconfig")):
+        if "pods" in {pt.lower() for pt in xc.parts}:
+            continue
+        xc_txt = xc.read_text(encoding="utf-8", errors="replace")
+        for key in ("CURRENT_PROJECT_VERSION", "FLUTTER_BUILD_NUMBER"):
+            m_xc = re.search(rf"^(\s*{key}\s*=\s*\"?)(\d+)(\"?\s*)$", xc_txt, re.M)
+            if m_xc:
+                old = int(m_xc.group(2))
+                new = old + 1
+                new_xc = (
+                    xc_txt[:m_xc.start()]
+                    + f"{m_xc.group(1)}{new}{m_xc.group(3)}"
+                    + xc_txt[m_xc.end():]
+                )
+                xc.write_text(new_xc, encoding="utf-8")
+                try:
+                    rel = xc.relative_to(ios_dir).as_posix()
+                except ValueError:
+                    rel = xc.as_posix()
+                return old, new, [rel]
+
+    raise RuntimeError(f"{xcodeproj.name}/project.pbxproj 里没找到可递增的整数 CURRENT_PROJECT_VERSION。")
+
+
+# ------------------------------------------------------------------ 统一加载与写出
+
 def load(ios_dir, overrides=None):
     """读配置，返回一个 dict。
 
-    ios_dir 是项目的 ios/ 目录（含 project.yml 的那层）。
-    overrides 是命令行传进来的值，优先级最高，None 的项会被忽略。
+    优先级：命令行 overrides > ship.config.json > project.yml 推断 > *.xcodeproj 推断。
     """
     ios_dir = Path(ios_dir)
     cfg = dict(DEFAULTS)
@@ -296,12 +1104,22 @@ def load(ios_dir, overrides=None):
             cfg["_source"] = str(cand)
             break
 
-    # 3. 从 project.yml 补空
-    inferred = _infer_from_project_yml(ios_dir)
-    for k, v in inferred.items():
-        if not cfg.get(k) and v:
-            cfg[k] = v
-            cfg.setdefault("_inferred", []).append(k)
+    # 3. 从 project.yml 补空；没有 project.yml 时从 *.xcodeproj 补空
+    yml_inferred = _infer_from_project_yml(ios_dir)
+    if yml_inferred:
+        for k, v in yml_inferred.items():
+            if not cfg.get(k) and v is not None and v != "":
+                cfg[k] = v
+                cfg.setdefault("_inferred", []).append(k)
+        cfg.setdefault("_inferred_from", "project.yml")
+    else:
+        pbx_inferred = _infer_from_xcodeproj(ios_dir)
+        if pbx_inferred:
+            for k, v in pbx_inferred.items():
+                if not cfg.get(k) and v is not None and v != "":
+                    cfg[k] = v
+                    cfg.setdefault("_inferred", []).append(k)
+            cfg.setdefault("_inferred_from", pbx_inferred.get("xcodeproj") or "project.pbxproj")
 
     # 1. 命令行覆盖
     for k, v in (overrides or {}).items():
@@ -341,14 +1159,15 @@ def describe(cfg):
     if src:
         return f"配置来自 {Path(src).name}"
     if inferred:
-        return f"从 project.yml 推断出：{', '.join(inferred)}"
+        where = cfg.get("_inferred_from") or "project.yml"
+        return f"从 {where} 推断出：{', '.join(inferred)}"
     return "全部使用命令行参数"
 
 
 def write_example(path, ios_dir=None):
     """生成一份样板配置。
 
-    已经从 project.yml 推断出来的值直接填进去（省得用户改一遍还改错），
+    已经从 project.yml 或 *.xcodeproj 推断出来的值直接填进去（省得用户改一遍还改错），
     推断不出来的留占位，并在返回时告诉调用方哪些还要手填。
     """
     path = Path(path)
@@ -367,6 +1186,9 @@ def write_example(path, ios_dir=None):
     }
 
     inferred = _infer_from_project_yml(ios_dir)
+    if not inferred:
+        inferred = _infer_from_xcodeproj(ios_dir)
+
     filled = []
     for k, v in inferred.items():
         if k in sample and v:
@@ -376,7 +1198,13 @@ def write_example(path, ios_dir=None):
     if sample["scheme"] and not sample["profileName"]:
         sample["profileName"] = f"{sample['scheme']} AppStore"
 
-    # 多 target 工程：检测到 app-extension 时写入 extensions；单 target 保持原样不加空字段
+    # 原生 .xcodeproj 工程记录工程相对路径
+    for opt_key in ("xcodeproj", "xcworkspace", "appGroups", "icloudContainers"):
+        if inferred.get(opt_key):
+            sample[opt_key] = inferred[opt_key]
+            filled.append(opt_key)
+
+    # 多 target 工程：检测到 app-extension / watchapp2 时写入 extensions；单 target 保持原样不加空字段
     if inferred.get("extensions"):
         sample["extensions"] = inferred["extensions"]
         filled.append("extensions")

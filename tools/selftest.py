@@ -1,27 +1,38 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""离线自测。不联网、不调 Apple API、不需要证书。
+"""离线自测。不联网、不调真实 Apple API、不需要证书、甚至不装 cryptography 也能跑通。
 
 覆盖的是「不测就会悄悄坏掉」的那部分：
-  - 配置优先级（命令行 > ship.config.json > project.yml 推断 > 默认）
-  - project.yml 的正则推断，尤其是 xcodeDir ≠ target 名这种情况
-  - 必填项校验
-  - 各脚本能被 import（语法和顶层代码没问题）
-  - 不依赖 Apple API 的纯函数：PTP 风格的分页、JWT 结构、base64 处理
+  - 配置优先级（命令行 > ship.config.json > project.yml > *.xcodeproj > 默认）
+  - project.yml 与原生 *.xcodeproj/project.pbxproj（含 Capacitor / Flutter / Widget / Watch）解析
+  - find_p8() 列表解包与 .p8 原始 PEM / 单行转义 / Base64 双格式兼容
+  - 零依赖 PNG IHDR/tRNS 图标尺寸与 Alpha 透明通道预检（ITMS-90022 拦截）
+  - .mobileprovision CMS 内嵌 XML Plist 权限核验（App Groups / iCloud 容器 / 过期）
+  - --derive-key HMAC-DRBG(SHA-256) 确定性 RSA-2048 派生与 shade-lab 黄金向量一致性
+  - 纯 Python .ipa Info.plist 提取与 ASC buildUploads 分片上传协议模拟
+  - cert-export 导出包与 doctor / status / logs 的 --json Agent 输出结构
 
 用法：
   python tools/selftest.py
   python tools/selftest.py -v      # 每条断言都打印
 """
 
+import base64
+import contextlib
+import datetime as dt
+import hashlib
 import io
 import json
 import os
+import plistlib
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import traceback
+import zipfile
+import zlib
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -59,10 +70,6 @@ def test_infer():
 
     import shipconfig as sc
 
-    # 关键场景：target 名 ≠ 源码目录名。
-    # 模板里 target 叫 MyApp，源码放 App/ 下。早期版本把 xcodeDir
-    # 当成 target 名，导致 doctor 去 MyApp/Assets.xcassets 找图标，
-    # 找不到还报「缺图标」。
     yml = """
 name: Demo
 options:
@@ -95,7 +102,6 @@ schemes:
         eq(got.get("appName"), "Demo App", "appName 取 CFBundleDisplayName")
         eq(got.get("teamId"), "ABCDE12345", "teamId 取 DEVELOPMENT_TEAM")
 
-    # 没有任何文件时不能崩，只能返回空
     with tempfile.TemporaryDirectory() as td:
         eq(sc._infer_from_project_yml(td), {}, "空目录返回空 dict")
 
@@ -110,24 +116,19 @@ def test_precedence():
         td = Path(td)
         (td / "project.yml").write_text(yml, encoding="utf-8")
 
-        # 只有 project.yml
         cfg = sc.load(td)
         eq(cfg["bundleId"], "com.from.yml", "只有 project.yml 时用推断值")
 
-        # 加 ship.config.json
         (td / "ship.config.json").write_text(
             json.dumps({"bundleId": "com.from.json"}), encoding="utf-8")
         eq(sc.load(td)["bundleId"], "com.from.json", "json 覆盖 project.yml")
 
-        # 命令行最高
         eq(sc.load(td, {"bundleId": "com.from.cli"})["bundleId"],
            "com.from.cli", "命令行覆盖 json")
 
-        # None 的覆盖项要被忽略，不能把已有值冲掉
         eq(sc.load(td, {"bundleId": None})["bundleId"],
            "com.from.json", "覆盖项为 None 时忽略")
 
-        # 未知键要被过滤掉
         (td / "ship.config.json").write_text(
             json.dumps({"bundleId": "com.json", "typo": 1}), encoding="utf-8")
         check("typo" not in sc.load(td), "未知配置键被过滤")
@@ -159,7 +160,6 @@ def test_write_example():
         eq(data["xcodeDir"], "Src", "样板里填好了推断出的 xcodeDir")
         eq(data["profileName"], "X AppStore", "profileName 按 scheme 生成")
         check("bundleId" in filled, "返回已填充的键名")
-        # 样板本身必须能过校验，否则 init 之后还要手改
         eq(sc.validate(data), [], "样板本身通过校验")
 
 
@@ -170,6 +170,8 @@ def test_describe():
 
     check("project.yml" in sc.describe({"_inferred": ["bundleId"]}),
           "无 json 时说明从 project.yml 推断")
+    check("App.xcodeproj" in sc.describe({"_inferred": ["bundleId"], "_inferred_from": "App.xcodeproj"}),
+          "原生工程说明从 *.xcodeproj 推断")
     check(sc.describe({}).startswith("全部"), "什么都没有时说明用命令行")
 
 
@@ -185,8 +187,6 @@ def test_imports():
         except Exception:
             check(False, f"import {mod}", traceback.format_exc())
 
-    # apple-auto.py / testflight.py / ship.py 顶层有副作用（读 argparse、
-    # 找 p8），不能直接 import。用 py_compile 挡语法错误。
     import py_compile
 
     with tempfile.TemporaryDirectory() as td:
@@ -194,8 +194,6 @@ def test_imports():
                      "make-icon.py", "selftest.py"):
             p = HERE / name
             try:
-                # cfile 必须是真实路径：Windows 上传 os.devnull 会被
-                # py_compile 拒绝（"nul is a non-regular file"）。
                 py_compile.compile(str(p), cfile=os.path.join(td, name + "c"),
                                    doraise=True)
                 check(True, f"{name} 语法通过")
@@ -206,15 +204,13 @@ def test_imports():
 def test_tools_smoke():
     section("工具横幅与帮助")
 
-    import subprocess
-
     r = subprocess.run([sys.executable, str(HERE / "ship.py"), "--help"],
                        capture_output=True, text=True)
     eq(r.returncode, 0, "ship.py --help 退出码 0")
-    for action in ("doctor", "setup", "secrets", "release", "status", "init", "deps"):
+    for action in ("doctor", "setup", "cert-export", "secrets", "upload",
+                   "release", "status", "init", "deps"):
         check(action in r.stdout, f"帮助里列出 {action}")
 
-    # deps 必须能在任何目录跑（它不依赖 project.yml），而且 --dry-run 不能真的装包
     r = subprocess.run([sys.executable, str(HERE / "ship.py"), "deps", "--dry-run"],
                        capture_output=True, text=True, cwd=str(HERE))
     eq(r.returncode, 0, "deps --dry-run 退出码 0")
@@ -228,6 +224,7 @@ def test_tools_smoke():
     r = subprocess.run([sys.executable, str(HERE / "apple-auto.py"), "--help"],
                        capture_output=True, text=True)
     eq(r.returncode, 0, "apple-auto.py --help 退出码 0")
+    check("--derive-key" in r.stdout, "apple-auto.py 帮助列出 --derive-key")
 
 
 # ------------------------------------------------------------------ 纯函数
@@ -235,11 +232,6 @@ def test_tools_smoke():
 def test_ptp_container():
     section("PTP 容器编解码")
 
-    import struct
-
-    # PTP over USB 的命令容器：
-    #   Length(4) Type(2) Code(2) TransactionID(4) Params(4*N)
-    # 全小端。这个格式在相机控制里到处都是，编错了表现是相机不响应。
     def build(code, tid, params=()):
         body = struct.pack("<HHI", 1, code, tid)
         params_bin = b"".join(struct.pack("<I", p) for p in params)
@@ -247,7 +239,6 @@ def test_ptp_container():
         return struct.pack("<I", length) + body + params_bin
 
     raw = build(0x1001, 7, [0xFFFFFFFF, 0x5001])
-    # Length(4) + Type(2) + Code(2) + TransactionID(4) + 2 个参数(8) = 20
     eq(len(raw), 20, "容器长度 = 4 + 2 + 2 + 4 + 2*4")
     eq(struct.unpack("<I", raw[:4])[0], 20, "Length 字段与实际长度一致")
     eq(struct.unpack("<H", raw[4:6])[0], 1, "Type = 1（命令）")
@@ -259,13 +250,9 @@ def test_ptp_container():
 def test_jwt_shape():
     section("ASC API JWT 结构")
 
-    import base64
-    import hashlib
     import hmac
     import time
 
-    # 只验结构，不连网：ES256 的签名我们在这里用 HS256 占位，
-    # 因为重点是 iss/iat/exp/aud 这几个字段有没有写对。
     key_id = "ABC1234567"
     issuer = "69a6de7c-1111-2222-3333-444455556666"
 
@@ -294,7 +281,6 @@ def test_jwt_shape():
     eq(p["aud"], "appstoreconnect-v1", "aud 固定值")
     eq(p["iss"], issuer, "iss = Issuer ID")
     check(p["exp"] - p["iat"] <= 20 * 60, "有效期不超过 20 分钟")
-    # ES256 的签名是固定的 64 字节（r||s 各 32），不是 DER
     check(len(base64.urlsafe_b64decode(
         base64.urlsafe_b64encode(b"\x00" * 64))) == 64, "ES256 签名为 64 字节定长")
 
@@ -302,19 +288,9 @@ def test_jwt_shape():
 def test_sensitive_paths():
     section("凭据误提交检测")
 
-    # ship.py 顶层会读 argparse，只能按路径加载它的纯函数。
-    # 这里用 exec 只取需要的几个名字，避免 import 副作用。
-    src = (HERE / "ship.py").read_text(encoding="utf-8")
-    ns = {}
-    for name in ("SENSITIVE_SUFFIX", "SENSITIVE_NAME", "is_sensitive_path"):
-        start = src.index(name + " =") if name.isupper() else src.index("def " + name)
-        if name.isupper():
-            block = src[start:src.index("\n\n", start)]
-        else:
-            block = src[start:src.index("\n\n\ndef ", start)]
-        exec(block, ns)
+    import ship as sh
 
-    is_s = ns["is_sensitive_path"]
+    is_s = sh.is_sensitive_path
 
     must_flag = [
         "cert/distribution.p12",
@@ -331,7 +307,6 @@ def test_sensitive_paths():
         "README.md",
         "template/.gitignore",
         "docs/pitfalls.md",
-        # 名字里带 cert 但不是签名材料，别误报
         "docs/cert-guide.md",
         "App/Certificate.swift",
     ]
@@ -366,7 +341,6 @@ def test_rename():
         check("name: PhotoHelper" in yml, "project.yml 顶层 name 已改")
         check("PRODUCT_BUNDLE_IDENTIFIER: com.testuser.myapp" in yml, "Bundle ID 已改")
         check("bundleIdPrefix: com.testuser" in yml, "bundleIdPrefix 跟着改了")
-        # 只允许注释里还留着旧名当例子
         check(yml.count("MyApp") <= 1, "target / scheme / build.targets 都改到了")
 
         wf = (ios / ".github/workflows/ios.yml").read_text(encoding="utf-8")
@@ -376,7 +350,6 @@ def test_rename():
               "workflow 的四个 env 已改")
         check("MyApp" not in wf and "com.example" not in wf, "workflow 里没有残留旧值")
 
-        # init 要能把改名后的值推断出来
         r2 = subprocess.run([sys.executable, str(ios / "tools" / "ship.py"), "init"],
                             capture_output=True, text=True, errors="replace", cwd=str(ios))
         check(r2.returncode == 0, "rename 后 init 能跑")
@@ -418,7 +391,6 @@ def test_new():
         check("name: iOS 构建并上传 TestFlight" in wf, "工作流名字没被误改")
         check("BUNDLE_ID: com.testuser.photohelper" in wf, "workflow 的 Bundle ID 已改")
 
-        # 目录非空时要拒绝，避免覆盖别人的项目
         r2 = subprocess.run(
             [sys.executable, str(HERE / "ship.py"), "new", str(dest),
              "--bundle-id", "com.testuser.other"],
@@ -432,8 +404,6 @@ def test_generic():
 
     tf_src = (HERE / "testflight.py").read_text(encoding="utf-8")
 
-    # 这几个词来自最初那个相机项目的 TestFlight 文案。模板里不能出现——
-    # 任何人拿它发自己的 App，TestFlight 里都会显示别人的业务描述。
     for word in ("取景", "开始探测", "A7M4"):
         check(word not in tf_src, f"testflight.py 不含业务词「{word}」")
 
@@ -455,11 +425,8 @@ def test_generic():
 def test_tracked_secrets():
     section("git 跟踪检查")
 
-    import subprocess
-
     with tempfile.TemporaryDirectory() as td:
         td = Path(td)
-        # 不是 git 仓库时返回 None，doctor 要据此降级而不是报错
         r = subprocess.run(["git", "ls-files"], cwd=str(td),
                            capture_output=True, text=True)
         check(r.returncode != 0, "临时目录本来不是 git 仓库")
@@ -474,7 +441,6 @@ def test_tracked_secrets():
                                capture_output=True, text=True).stdout.splitlines()
         eq(files, ["App.swift"], "只暂存了源码，敏感文件没进索引")
 
-        # 故意把 cert/ 加进去，模拟「忘了 .gitignore」的后果
         subprocess.run(["git", "add", "-f", "cert/secrets.txt"], cwd=str(td), check=True)
         files = subprocess.run(["git", "ls-files"], cwd=str(td),
                                capture_output=True, text=True).stdout.splitlines()
@@ -483,29 +449,35 @@ def test_tracked_secrets():
 
 
 def test_version_bump():
-    section("build 号递增")
+    section("build 号递增（project.yml）")
 
-    import re
+    import shipconfig as sc
 
-    # ship.py 用正则改 project.yml，不能把引号、缩进、其他内容弄坏
-    sample = 'name: X\n    MARKETING_VERSION: "1.0"\n    CURRENT_PROJECT_VERSION: "4"\n    OTHER: keep\n'
-
-    def bump(txt):
-        return re.sub(r'(CURRENT_PROJECT_VERSION:\s*"?)(\d+)("?)',
-                      lambda m: m.group(1) + str(int(m.group(2)) + 1) + m.group(3),
-                      txt, count=1)
-
-    out = bump(sample)
-    check('CURRENT_PROJECT_VERSION: "5"' in out, "build 号 +1 且保留引号")
-    check('MARKETING_VERSION: "1.0"' in out, "版本号不动")
-    check('OTHER: keep' in out, "其他行不动")
-    check(out.count("\n") == sample.count("\n"), "行数不变")
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        sample = (
+            'name: X\n'
+            'targets:\n'
+            '  X:\n'
+            '    settings:\n'
+            '      base:\n'
+            '        MARKETING_VERSION: "1.0"\n'
+            '        CURRENT_PROJECT_VERSION: "4"\n'
+            '        OTHER: keep\n'
+        )
+        (td / "project.yml").write_text(sample, encoding="utf-8")
+        old, new, files = sc.bump_project_build_number(td)
+        eq((old, new, files), (4, 5, ["project.yml"]), "bump_project_build_number 返回 (4, 5, ['project.yml'])")
+        out = (td / "project.yml").read_text(encoding="utf-8")
+        check('CURRENT_PROJECT_VERSION: "5"' in out, "build 号 +1 且保留引号")
+        check('MARKETING_VERSION: "1.0"' in out, "版本号不动")
+        check('OTHER: keep' in out, "其他行不动")
+        check(out.count("\n") == sample.count("\n"), "行数不变")
 
 
 def test_secrets_parsing():
     section("secrets.txt 解析")
 
-    # 格式是 KEY=BASE64，值里可能有 = 填充，所以只能按第一个 = 切
     content = (
         "# 自动生成\n"
         "ASC_KEY_ID=ABC1234567\n"
@@ -528,14 +500,11 @@ def test_secrets_parsing():
     check("#" not in got, "注释行被跳过")
 
 
-# ------------------------------------------------------------------ 入口
-
 def test_logs_parsing():
     section("失败日志过滤")
 
     import ship as sh
 
-    # gh --log-failed 的真实行格式：job \t step \t 时间戳 内容
     raw = (
         "build\t上传到 TestFlight\t2026-10-24T02:22:54.0950000Z [altool] status : 409\n"
         "build\t上传到 TestFlight\t2026-10-24T02:22:54.0960000Z \x1b[0m\n"
@@ -555,13 +524,11 @@ def test_logs_parsing():
     eq(rows[2][2], "literal escape", "字面转义剥完只剩正文")
     eq(rows[3][1], "Archive", "不同步骤能区分开")
 
-    # 命中表要覆盖上传阶段最常见的几种，否则这条命令等于没过滤
     sigs = [s for s, _ in sh.LOG_HINTS]
     for must in ("90713", "90022", "bundle version must be higher",
                  "MAC verification failed", "No profiles for"):
         check(must in sigs, f"命中表包含 {must}")
 
-    # 每条提示都得能落到 docs/pitfalls.md 或 README 的某一条上，不能凭空写
     check(all(h.strip() for _s, h in sh.LOG_HINTS), "每条命中都有对应的修法")
 
 
@@ -570,7 +537,6 @@ def test_multitarget_extensions():
 
     import shipconfig as sc
 
-    # 故意把 Widget 扩展写在主 App 前面，确认主 bundleId / xcodeDir 仍取自 application target
     multi_yml = """
 name: SuiteApp
 options:
@@ -674,13 +640,11 @@ schemes:
         eq(exts[1]["appGroups"], ["group.com.example.suite", "group.com.example.shared"],
            "从外部 .entitlements plist 读取 App Groups")
 
-        # ship.py init 在多 target 工程下应把 extensions 写进 ship.config.json
         out_path, filled = sc.write_example(td / "ship.config.json", td)
         written = json.loads(out_path.read_text(encoding="utf-8"))
         check("extensions" in filled, "init 报告已填充 extensions")
         eq(len(written.get("extensions") or []), 2, "ship.config.json 记录了 2 个扩展")
 
-        # 单 target 工程保持向后兼容：不写空的 extensions 字段
         single_td = td / "single"
         single_td.mkdir()
         (single_td / "project.yml").write_text(
@@ -692,7 +656,6 @@ schemes:
         s_data = json.loads(s_out.read_text(encoding="utf-8"))
         check("extensions" not in s_data, "单 target 的 ship.config.json 不冗余写入 extensions")
 
-        # doctor 在本地材料阶段就要报告扩展 target、所需描述文件与 App Groups
         shutil.copytree(HERE, td / "tools")
         r_doc = subprocess.run(
             [sys.executable, str(td / "tools" / "ship.py"), "doctor"],
@@ -704,21 +667,846 @@ schemes:
               "doctor 报告扩展关联的 App Groups")
 
 
+# ------------------------------------------------------------------ v0.3.0 新增测试套件
+
+def _build_synthetic_p8_pem(scalar_32b):
+    """用纯标准库 ASN.1 构造一把合法的 PKCS#8 P-256 .p8 PEM，不依赖 cryptography。"""
+    import ship as sh
+    aa = sh.aa
+    # SEC1 ECPrivateKey ::= SEQUENCE { INTEGER(1), OCTET STRING(32B), [0] OID prime256v1 }
+    oid_secp256r1 = bytes.fromhex("06082a8648ce3d030107")
+    sec1 = aa._der_seq([
+        aa._der_int(1),
+        aa._der_tlv(0x04, scalar_32b),
+        aa._der_tlv(0xA0, oid_secp256r1),
+    ])
+    # PKCS#8 PrivateKeyInfo ::= SEQUENCE { INTEGER(0), SEQUENCE { OID ecPublicKey, OID prime256v1 }, OCTET STRING(sec1) }
+    oid_ec_pub = bytes.fromhex("06072a8648ce3d0201")
+    alg_id = aa._der_seq([oid_ec_pub, oid_secp256r1])
+    pkcs8 = aa._der_seq([
+        aa._der_int(0),
+        alg_id,
+        aa._der_tlv(0x04, sec1),
+    ])
+    b64 = base64.b64encode(pkcs8).decode("ascii")
+    wrapped = "\n".join(b64[i:i + 64] for i in range(0, len(b64), 64))
+    return f"-----BEGIN PRIVATE KEY-----\n{wrapped}\n-----END PRIVATE KEY-----\n"
+
+
+def test_find_p8_and_pem_base64():
+    section("find_p8() 列表解包回归与 .p8 原文/Base64 双格式兼容")
+
+    import argparse
+    import ship as sh
+
+    aa = sh.aa
+    tf = sh.tf
+
+    # 1. 回归测试：find_p8() 返回 list[str] 时，ship.resolve_p8 和 testflight.resolve_p8_path 绝不能返回列表或 "['...']"
+    orig_find = aa.find_p8
+    try:
+        fake_list = ["/tmp/AuthKey_NEW9876543.p8", "/tmp/AuthKey_OLD1111111.p8"]
+        aa.find_p8 = lambda: list(fake_list)
+
+        dummy_args = argparse.Namespace(p8="")
+        got_ship, err_ship = sh.resolve_p8(dummy_args, {}, None)
+        eq(err_ship, None, "ship.resolve_p8 无报错")
+        eq(got_ship, "/tmp/AuthKey_NEW9876543.p8", "ship.resolve_p8 正确取列表首项字符串，而非 str(list)")
+        check(isinstance(got_ship, str) and not got_ship.startswith("["), "ship.resolve_p8 返回纯净路径字符串")
+
+        got_tf, err_tf = tf.resolve_p8_path(aa, "", {})
+        eq(err_tf, None, "testflight.resolve_p8_path 无报错")
+        eq(got_tf, "/tmp/AuthKey_NEW9876543.p8", "testflight.resolve_p8_path 正确解包 list[str]")
+        eq(aa.infer_key_id(got_tf), "NEW9876543", "infer_key_id 从解包后的路径提取 10 位 Key ID")
+        eq(aa.infer_key_id(fake_list), "NEW9876543", "infer_key_id 即使收到 list 也能防御性取首项")
+
+        # 2. 当 find_p8() 为空时，ASC_KEY_CONTENT 既支持 Base64，也支持原始 PEM 与单行 \n 转义 PEM
+        aa.find_p8 = lambda: []
+        scalar = hashlib.sha256(b"p8-format-test").digest()
+        raw_pem = _build_synthetic_p8_pem(scalar)
+        escaped_pem = raw_pem.strip().replace("\n", "\\n")
+        b64_pem = base64.b64encode(raw_pem.encode("ascii")).decode("ascii")
+
+        for label, val in (("原始多行 PEM", raw_pem), ("单行 \\n 转义 PEM", escaped_pem), ("Base64 编码 PEM", b64_pem)):
+            decoded = aa.decode_p8_text(val)
+            check(decoded is not None and b"-----BEGIN PRIVATE KEY-----" in decoded,
+                  f"decode_p8_text 支持 {label}")
+            eq(aa.extract_p8_ec_scalar(decoded), scalar, f"{label} 提取出的 32B 标量完全一致")
+
+            tmp_p, why = sh.resolve_p8(dummy_args, {"ASC_KEY_CONTENT": val}, None)
+            check(tmp_p is not None and Path(tmp_p).is_file(), f"resolve_p8 从 secrets 反解 {label}")
+            if tmp_p and Path(tmp_p).is_file():
+                os.unlink(tmp_p)
+
+        eq(aa.decode_p8_text("not-a-valid-key!!!"), None, "非法文本 decode_p8_text 返回 None")
+    finally:
+        aa.find_p8 = orig_find
+
+
+def _make_png_bytes(width, height, color_type=2, include_trns=False):
+    """用标准库构造最小合法 PNG 字节流（用于离线测试各种色彩模式与 tRNS 块）。"""
+    def chunk(ctype, data):
+        crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+        return struct.pack(">I4s", len(data), ctype) + data + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, color_type, 0, 0, 0)
+    out = bytearray(b"\x89PNG\r\n\x1a\n")
+    out.extend(chunk(b"IHDR", ihdr))
+    if color_type == 3:
+        out.extend(chunk(b"PLTE", b"\xff\x00\x00"))
+    if include_trns:
+        out.extend(chunk(b"tRNS", b"\x00"))
+    # 1×1 占位压缩数据即可（头部检测只扫描 chunk header，不解压像素）
+    out.extend(chunk(b"IDAT", zlib.compress(b"\x00\x00\x00\x00")))
+    out.extend(chunk(b"IEND", b""))
+    return bytes(out)
+
+
+def test_png_icon_precheck():
+    section("零依赖 PNG 图标透明通道与尺寸预检（拦截 ITMS-90022）")
+
+    import ship as sh
+
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        p_ok = td / "opaque_1024.png"
+        p_ok.write_bytes(_make_png_bytes(1024, 1024, color_type=2, include_trns=False))
+        res_ok = sh._inspect_png_icon(p_ok)
+        eq((res_ok["valid"], res_ok["width"], res_ok["height"], res_ok["has_alpha"]),
+           (True, 1024, 1024, False), "1024×1024 RGB 不透明图标检测通过")
+
+        p_rgba = td / "rgba_1024.png"
+        p_rgba.write_bytes(_make_png_bytes(1024, 1024, color_type=6))
+        res_rgba = sh._inspect_png_icon(p_rgba)
+        eq((res_rgba["valid"], res_rgba["has_alpha"], res_rgba["color_type"]),
+           (True, True, 6), "color_type=6 (RGBA) 被识别为含 Alpha 透明通道")
+
+        p_ga = td / "gray_alpha.png"
+        p_ga.write_bytes(_make_png_bytes(1024, 1024, color_type=4))
+        check(sh._inspect_png_icon(p_ga)["has_alpha"], "color_type=4 (Grayscale+Alpha) 被识别为含 Alpha")
+
+        p_trns = td / "palette_trns.png"
+        p_trns.write_bytes(_make_png_bytes(1024, 1024, color_type=3, include_trns=True))
+        res_trns = sh._inspect_png_icon(p_trns)
+        eq((res_trns["has_trns"], res_trns["has_alpha"]), (True, True),
+           "索引色 PNG 带 tRNS 透明块被精准抓出")
+
+        p_small = td / "small_512.png"
+        p_small.write_bytes(_make_png_bytes(512, 512, color_type=2))
+        res_small = sh._inspect_png_icon(p_small)
+        eq((res_small["width"], res_small["height"], res_small["has_alpha"]),
+           (512, 512, False), "非 1024 尺寸精确读出 512×512")
+
+        p_bad = td / "fake.png"
+        p_bad.write_bytes(b"GIF89a-not-a-png")
+        eq(sh._inspect_png_icon(p_bad)["valid"], False, "损坏或非 PNG 文件头返回 valid=False")
+
+        # 验证 doctor --json 在第 1 组直接把透明图标列为阻塞项（XX）
+        proj = td / "proj"
+        icon_dir = proj / "App" / "Assets.xcassets" / "AppIcon.appiconset"
+        icon_dir.mkdir(parents=True)
+        (proj / "project.yml").write_text(
+            'name: IconDemo\ntargets:\n  IconDemo:\n    type: application\n    sources:\n      - path: App\n'
+            '    settings:\n      base:\n        PRODUCT_BUNDLE_IDENTIFIER: com.example.icondemo\n'
+            '        MARKETING_VERSION: "1.0"\n        CURRENT_PROJECT_VERSION: "1"\n',
+            encoding="utf-8",
+        )
+        (icon_dir / "icon.png").write_bytes(_make_png_bytes(1024, 1024, color_type=6))
+        shutil.copytree(HERE, proj / "tools")
+
+        r_alpha = subprocess.run(
+            [sys.executable, str(proj / "tools" / "ship.py"), "doctor", "--json"],
+            capture_output=True, text=True, errors="replace", cwd=str(proj),
+        )
+        eq(r_alpha.returncode, 1, "透明图标下 doctor 返回阻塞退出码 1")
+        doc_alpha = json.loads(r_alpha.stdout)
+        check(any("Alpha 透明通道" in b["message"] for b in doc_alpha["blockers"]),
+              "doctor --json 的 blockers 明确拦截 Alpha 透明通道图标")
+
+        # 换成不透明但只有 512×512 的图标，同样应在本地被拦截
+        (icon_dir / "icon.png").write_bytes(_make_png_bytes(512, 512, color_type=2))
+        r_size = subprocess.run(
+            [sys.executable, str(proj / "tools" / "ship.py"), "doctor", "--json"],
+            capture_output=True, text=True, errors="replace", cwd=str(proj),
+        )
+        doc_size = json.loads(r_size.stdout)
+        check(any("1024×1024" in b["message"] for b in doc_size["blockers"]),
+              "doctor --json 的 blockers 明确拦截非 1024×1024 图标")
+
+
+def test_native_xcodeproj_multitarget_and_bump():
+    section("原生 .xcodeproj / Capacitor / Flutter 多 Target 解析与构建号递增")
+
+    import shipconfig as sc
+
+    pbxproj_sample = """// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	objectVersion = 56;
+	objects = {
+/* Begin PBXFileReference section */
+		F001 /* App.entitlements */ = {isa = PBXFileReference; path = App/App.entitlements; sourceTree = "<group>"; };
+		F002 /* Widget.entitlements */ = {isa = PBXFileReference; path = DemoWidget/Widget.entitlements; sourceTree = "<group>"; };
+		F003 /* Base.xcconfig */ = {isa = PBXFileReference; path = Config/Base.xcconfig; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXNativeTarget section */
+		T_WIDGET /* DemoWidget */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = CL_WIDGET;
+			name = DemoWidget;
+			productType = "com.apple.product-type.app-extension";
+		};
+		T_APP /* CapApp */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = CL_APP;
+			name = CapApp;
+			productType = "com.apple.product-type.application";
+		};
+		T_WATCH /* DemoWatch */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = CL_WATCH;
+			name = DemoWatch;
+			productType = "com.apple.product-type.application.watchapp2";
+		};
+		T_TEST /* CapAppTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = CL_TEST;
+			name = CapAppTests;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		P_ROOT /* Project object */ = {
+			isa = PBXProject;
+			buildConfigurationList = CL_PROJ;
+		};
+/* End PBXProject section */
+
+/* Begin XCBuildConfiguration section */
+		C_PROJ_REL = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = F003 /* Base.xcconfig */;
+			buildSettings = {
+				MARKETING_VERSION = 2.3.0;
+				CURRENT_PROJECT_VERSION = 7;
+			};
+			name = Release;
+		};
+		C_APP_REL = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = App/App.entitlements;
+				CURRENT_PROJECT_VERSION = 7;
+				INFOPLIST_KEY_CFBundleDisplayName = "Cap Shade";
+				PRODUCT_BUNDLE_IDENTIFIER = club.miao.capapp;
+			};
+			name = Release;
+		};
+		C_WIDGET_REL = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = DemoWidget/Widget.entitlements;
+				CURRENT_PROJECT_VERSION = 7;
+				PRODUCT_BUNDLE_IDENTIFIER = club.miao.capapp.widget;
+			};
+			name = Release;
+		};
+		C_WATCH_REL = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CURRENT_PROJECT_VERSION = 7;
+				PRODUCT_BUNDLE_IDENTIFIER = club.miao.capapp.watchkitapp;
+			};
+			name = Release;
+		};
+		C_TEST_REL = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				PRODUCT_BUNDLE_IDENTIFIER = club.miao.capapp.tests;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		CL_PROJ = {
+			isa = XCConfigurationList;
+			buildConfigurations = ( C_PROJ_REL );
+		};
+		CL_APP = {
+			isa = XCConfigurationList;
+			buildConfigurations = ( C_APP_REL );
+		};
+		CL_WIDGET = {
+			isa = XCConfigurationList;
+			buildConfigurations = ( C_WIDGET_REL );
+		};
+		CL_WATCH = {
+			isa = XCConfigurationList;
+			buildConfigurations = ( C_WATCH_REL );
+		};
+		CL_TEST = {
+			isa = XCConfigurationList;
+			buildConfigurations = ( C_TEST_REL );
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = P_ROOT;
+}
+"""
+    xcscheme_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<Scheme LastUpgradeVersion="1600" version="1.7">
+   <BuildAction parallelizeBuildables="YES" buildImplicitDependencies="YES">
+      <BuildActionEntries>
+         <BuildActionEntry buildForTesting="YES" buildForRunning="YES" buildForProfiling="YES" buildForArchiving="YES" buildForAnalyzing="YES">
+            <BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="T_APP" BuildableName="CapApp.app" BlueprintName="CapApp" ReferencedContainer="container:App.xcodeproj">
+            </BuildableReference>
+         </BuildActionEntry>
+      </BuildActionEntries>
+   </BuildAction>
+</Scheme>
+"""
+    app_ent = plistlib.dumps({
+        "com.apple.security.application-groups": ["group.club.miao.capapp"],
+        "com.apple.developer.icloud-container-identifiers": ["iCloud.club.miao.capapp"],
+    })
+    widget_ent = plistlib.dumps({
+        "com.apple.security.application-groups": ["group.club.miao.capapp"],
+    })
+
+    # 1. Capacitor 风格目录 `app/ios/App/App.xcodeproj`（无 project.yml，同时存在干扰项 Pods.xcodeproj）
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        cap_dir = root / "app" / "ios" / "App"
+        xcodeproj = cap_dir / "App.xcodeproj"
+        schemes_dir = xcodeproj / "xcshareddata" / "xcschemes"
+        schemes_dir.mkdir(parents=True)
+        (cap_dir / "Pods.xcodeproj").mkdir()
+        (cap_dir / "Pods.xcodeproj" / "project.pbxproj").write_text("// pods", encoding="utf-8")
+        (cap_dir / "App.xcworkspace").mkdir()
+
+        (xcodeproj / "project.pbxproj").write_text(pbxproj_sample, encoding="utf-8")
+        (schemes_dir / "CapScheme.xcscheme").write_text(xcscheme_xml, encoding="utf-8")
+        (cap_dir / "Config").mkdir()
+        (cap_dir / "Config" / "Base.xcconfig").write_text("DEVELOPMENT_TEAM = TEAM889900 // team\n", encoding="utf-8")
+        (cap_dir / "App" / "Assets.xcassets" / "AppIcon.appiconset").mkdir(parents=True)
+        (cap_dir / "App" / "App.entitlements").write_bytes(app_ent)
+        (cap_dir / "DemoWidget").mkdir()
+        (cap_dir / "DemoWidget" / "Widget.entitlements").write_bytes(widget_ent)
+
+        got = sc._infer_from_xcodeproj(root)
+        eq(got.get("xcodeproj"), "app/ios/App/App.xcodeproj", "扫描定位 Capacitor 嵌套 App.xcodeproj 并排除 Pods.xcodeproj")
+        eq(got.get("xcworkspace"), "app/ios/App/App.xcworkspace", "同步识别同级 .xcworkspace")
+        eq(got.get("scheme"), "CapScheme", "从 xcscheme 提取主应用构建 scheme")
+        eq(got.get("bundleId"), "club.miao.capapp", "主 bundleId 取 application target")
+        eq(got.get("appName"), "Cap Shade", "appName 取 INFOPLIST_KEY_CFBundleDisplayName")
+        eq(got.get("teamId"), "TEAM889900", "teamId 从关联 Base.xcconfig 继承解析")
+        eq(got.get("marketingVersion"), "2.3.0", "marketingVersion 从 pbxproj 解析")
+        eq(got.get("buildNumber"), 7, "buildNumber 从 pbxproj 解析")
+        eq(got.get("xcodeDir"), "app/ios/App/App", "xcodeDir 定位到含 Assets.xcassets 的源码目录")
+        eq(got.get("appGroups"), ["group.club.miao.capapp"], "主包 .entitlements App Groups 提取正确")
+        eq(got.get("icloudContainers"), ["iCloud.club.miao.capapp"], "主包 .entitlements iCloud 容器提取正确")
+
+        exts = got.get("extensions") or []
+        eq(len(exts), 2, "识别 app-extension 与 watchapp2，忽略 unit-test")
+        eq(exts[0]["bundleId"], "club.miao.capapp.widget", "Widget 扩展 Bundle ID")
+        eq(exts[0]["appGroups"], ["group.club.miao.capapp"], "Widget 扩展 App Groups")
+        eq(exts[1]["bundleId"], "club.miao.capapp.watchkitapp", "WatchApp2 Bundle ID")
+
+        # 无 project.yml 时跑 ship.py init 与 build 号递增
+        cfg = sc.load(root)
+        eq(sc.validate(cfg), [], "无 project.yml 的原生工程直接通过必填校验")
+        old_b, new_b, mod_files = sc.bump_project_build_number(root)
+        eq((old_b, new_b), (7, 8), "pbxproj 构建号从 7 递增到 8")
+        eq(mod_files, ["app/ios/App/App.xcodeproj/project.pbxproj"], "返回修改的 pbxproj 相对路径")
+        eq(sc.read_project_version_info(root), ("2.3.0", 8, "app/ios/App/App.xcodeproj"),
+           "递增后重新读取版本号为 2.3.0 (build 8)")
+        updated_pbx = (xcodeproj / "project.pbxproj").read_text(encoding="utf-8")
+        eq(updated_pbx.count("CURRENT_PROJECT_VERSION = 8;"), 4,
+           "主包与扩展的 CURRENT_PROJECT_VERSION 同步升为 8，避免内嵌扩展版号不一致被拒")
+
+    # 2. Flutter 风格 `ios/Runner.xcodeproj` + `Flutter/Release.xcconfig` -> `#include "Generated.xcconfig"`
+    flutter_pbx = """// !$*UTF8*$!
+{
+	objects = {
+/* Begin PBXFileReference section */
+		F_REL = {isa = PBXFileReference; path = Flutter/Release.xcconfig; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+/* Begin PBXNativeTarget section */
+		T_RUN = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = CL_RUN;
+			name = Runner;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+/* Begin XCBuildConfiguration section */
+		C_RUN_REL = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = F_REL;
+			buildSettings = {
+				PRODUCT_BUNDLE_IDENTIFIER = com.example.flutterapp;
+				MARKETING_VERSION = "$(FLUTTER_BUILD_NAME)";
+				CURRENT_PROJECT_VERSION = "$(FLUTTER_BUILD_NUMBER)";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+/* Begin XCConfigurationList section */
+		CL_RUN = {
+			isa = XCConfigurationList;
+			buildConfigurations = ( C_RUN_REL );
+		};
+/* End XCConfigurationList section */
+	};
+}
+"""
+    with tempfile.TemporaryDirectory() as td:
+        f_root = Path(td)
+        ios_dir = f_root / "ios"
+        (ios_dir / "Runner.xcodeproj").mkdir(parents=True)
+        (ios_dir / "Runner.xcodeproj" / "project.pbxproj").write_text(flutter_pbx, encoding="utf-8")
+        (ios_dir / "Flutter").mkdir()
+        (ios_dir / "Flutter" / "Generated.xcconfig").write_text(
+            "FLUTTER_BUILD_NAME=1.5.0\nFLUTTER_BUILD_NUMBER=12\n", encoding="utf-8"
+        )
+        (ios_dir / "Flutter" / "Release.xcconfig").write_text(
+            '#include? "Pods/Target Support Files/Pods-Runner/Pods-Runner.release.xcconfig"\n'
+            '#include "Generated.xcconfig"\n',
+            encoding="utf-8",
+        )
+
+        f_got = sc._infer_from_xcodeproj(f_root)
+        eq(f_got.get("bundleId"), "com.example.flutterapp", "Flutter Runner bundleId 提取正确")
+        eq(f_got.get("scheme"), "Runner", "Flutter 默认推断 Runner scheme")
+        eq(f_got.get("marketingVersion"), "1.5.0", "Flutter #include 链展开 $(FLUTTER_BUILD_NAME)")
+        eq(f_got.get("buildNumber"), 12, "Flutter #include 链展开 $(FLUTTER_BUILD_NUMBER)")
+
+        old_fb, new_fb, fb_files = sc.bump_project_build_number(f_root)
+        eq((old_fb, new_fb), (12, 13), "Flutter 间接引用构建号时自动递增 Generated.xcconfig")
+        eq(fb_files, ["ios/Flutter/Generated.xcconfig"], "记录被修改的 Generated.xcconfig 路径")
+
+
+def _make_cms_mobileprovision(name, uuid_str, team_id, bundle_id,
+                              app_groups=None, icloud_containers=None, days_valid=365):
+    """构造带真实二进制 CMS 头尾包装的模拟 .mobileprovision 字节流。"""
+    exp = dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=days_valid)
+    ent = {
+        "application-identifier": f"{team_id}.{bundle_id}",
+        "com.apple.developer.team-identifier": team_id,
+        "get-task-allow": False,
+    }
+    if app_groups is not None:
+        ent["com.apple.security.application-groups"] = list(app_groups)
+    if icloud_containers is not None:
+        ent["com.apple.developer.icloud-container-identifiers"] = list(icloud_containers)
+
+    pl = {
+        "Name": name,
+        "UUID": uuid_str,
+        "TeamIdentifier": [team_id],
+        "AppIDName": name,
+        "ExpirationDate": exp.replace(tzinfo=None),
+        "Entitlements": ent,
+    }
+    xml_bytes = plistlib.dumps(pl, fmt=plistlib.FMT_XML)
+    # 模拟 PKCS#7 / CMS DER 二进制信封前后缀
+    return b"\x30\x82\x05\x00\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x07\x02" + xml_bytes + b"\x31\x00\x00"
+
+
+def test_cms_mobileprovision_and_cert_export():
+    section("CMS .mobileprovision 本地权限核验与 cert-export 独立导出")
+
+    import ship as sh
+
+    aa = sh.aa
+
+    raw_prof = _make_cms_mobileprovision(
+        name="VIPCard AppStore",
+        uuid_str="11111111-2222-3333-4444-555555555555",
+        team_id="TEAM123456",
+        bundle_id="com.example.vipcard",
+        app_groups=["group.com.example.vipcard"],
+        icloud_containers=["iCloud.com.example.vipcard"],
+        days_valid=180,
+    )
+    info = aa.parse_mobileprovision(raw_prof)
+    eq(info["uuid"], "11111111-2222-3333-4444-555555555555", "CMS 提取 UUID")
+    eq(info["teamId"], "TEAM123456", "CMS 提取 Team ID")
+    eq(info["bundleId"], "com.example.vipcard", "CMS 剥离 Team 前缀提取 Bundle ID")
+    eq(info["appGroups"], ["group.com.example.vipcard"], "CMS 提取 application-groups")
+    eq(info["icloudContainers"], ["iCloud.com.example.vipcard"], "CMS 提取 icloud-container-identifiers")
+
+    ok_audit = aa.audit_profile_entitlements(
+        info,
+        expected_bundle_id="com.example.vipcard",
+        expected_app_groups=["group.com.example.vipcard"],
+        expected_icloud_containers=["iCloud.com.example.vipcard"],
+    )
+    eq(ok_audit["ok"], True, "权限齐全且未过期时核验通过")
+
+    miss_grp = aa.audit_profile_entitlements(
+        info,
+        expected_bundle_id="com.example.vipcard",
+        expected_app_groups=["group.com.example.vipcard", "group.com.example.extra"],
+    )
+    eq((miss_grp["ok"], miss_grp["missingAppGroups"]),
+       (False, ["group.com.example.extra"]), "精准报出后台漏勾的 App Group")
+
+    miss_ic = aa.audit_profile_entitlements(
+        info,
+        expected_bundle_id="com.example.vipcard",
+        expected_icloud_containers=["iCloud.com.example.other"],
+    )
+    eq((miss_ic["ok"], miss_ic["missingIcloudContainers"]),
+       (False, ["iCloud.com.example.other"]), "精准报出后台漏配的 iCloud 容器")
+
+    expired_raw = _make_cms_mobileprovision(
+        "Old", "uuid-old", "TEAM123456", "com.example.vipcard", days_valid=-5
+    )
+    eq(aa.audit_profile_entitlements(expired_raw, "com.example.vipcard")["expired"],
+       True, "已过期的描述文件被识别为 expired=True")
+
+    # 测试 cert-export 导出干净的 .p12 + 多 Target .mobileprovision + 指纹摘要
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        cert_dir = td / "cert"
+        (cert_dir / "profiles").mkdir(parents=True)
+        (cert_dir / "distribution.p12").write_bytes(b"FAKE_P12_BINARY")
+        (cert_dir / "distribution.cer").write_bytes(b"FAKE_DER_CERT_BYTES")
+        (cert_dir / "distribution.mobileprovision").write_bytes(raw_prof)
+        ext_prof = _make_cms_mobileprovision(
+            name="VIPWidget AppStore",
+            uuid_str="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            team_id="TEAM123456",
+            bundle_id="com.example.vipcard.widget",
+            app_groups=["group.com.example.vipcard"],
+        )
+        (cert_dir / "profiles" / "com.example.vipcard.mobileprovision").write_bytes(raw_prof)
+        (cert_dir / "profiles" / "com.example.vipcard.widget.mobileprovision").write_bytes(ext_prof)
+        (cert_dir / "secrets.txt").write_text(
+            "APPLE_TEAM_ID=TEAM123456\nIOS_CERT_PASSWORD=SecretPass12345678901234\n",
+            encoding="utf-8",
+        )
+
+        out_bundle = td / "exported"
+        r = subprocess.run(
+            [sys.executable, str(HERE / "ship.py"), "cert-export",
+             "--cert-dir", str(cert_dir), "--out", str(out_bundle),
+             "--bundle-id", "com.example.vipcard", "--json"],
+            capture_output=True, text=True, errors="replace",
+        )
+        check(r.returncode == 0, "ship.py cert-export --json 退出码 0", r.stderr[-200:])
+        summary = json.loads(r.stdout)
+        eq(summary["ok"], True, "cert-export 返回 ok=True")
+        check((out_bundle / "com.example.vipcard.p12").is_file(), "导出了按主包命名的 .p12")
+        check((out_bundle / "com.example.vipcard.mobileprovision").is_file(), "导出了主包 .mobileprovision")
+        check((out_bundle / "com.example.vipcard.widget.mobileprovision").is_file(), "导出了扩展 .mobileprovision")
+        check((out_bundle / "p12-password.txt").is_file(), "导出了独立权限的 p12-password.txt")
+        check("SecretPass12345678901234" not in r.stdout, "JSON/标准输出不直接泄露密码明文")
+        eq(len(summary["profiles"]), 2, "cert-summary.json 包含主包与扩展共 2 个描述文件")
+        check(":" in summary["certificate"]["sha1Fingerprint"]
+              and ":" in summary["certificate"]["md5Fingerprint"],
+              "生成了冒号分隔的 SHA-1 与 MD5 证书指纹")
+
+
+def test_derive_key_determinism():
+    section("--derive-key 确定性 RSA-2048 派生（与 shade-lab 黄金向量逐位对齐）")
+
+    import ship as sh
+
+    aa = sh.aa
+
+    scalar = hashlib.sha256(b"shade-lab ci-signing test key").digest()
+    pem = _build_synthetic_p8_pem(scalar)
+    b64_pem = base64.b64encode(pem.encode("ascii")).decode("ascii")
+
+    k1 = aa.derive_rsa_key_from_p8(pem)
+    k2 = aa.derive_rsa_key_from_p8(b64_pem)
+
+    eq(k1["pkcs1_der"], k2["pkcs1_der"], "原始 PEM 与 Base64 .p8 派生出完全相同的 PKCS#1 私钥字节")
+    eq(k1["n"].bit_length(), 2048, "派生 RSA 模数严格为 2048 位")
+    eq(k1["p"] * k1["q"], k1["n"], "n == p * q")
+    eq((k1["e"] * k1["d"]) % (k1["p"] - 1), 1,
+       "e * d ≡ 1 (mod p-1) Carmichael λ(n) 数学自检通过")
+    eq((k1["e"] * k1["d"]) % (k1["q"] - 1), 1,
+       "e * d ≡ 1 (mod q-1) Carmichael λ(n) 数学自检通过")
+
+    # 用派生出的私钥做一次真实 RSA 裸幂运算加解密验签：m^(e*d) mod n == m
+    msg_int = int.from_bytes(hashlib.sha256(b"ios-ship-v0.3.0").digest(), "big")
+    sig_int = pow(msg_int, k1["d"], k1["n"])
+    eq(pow(sig_int, k1["e"], k1["n"]), msg_int, "RSA 签名与公钥验签往返一致")
+
+    # 与 bocmiao/shade-lab ci-signing.test.mjs 的黄金测试向量比对！
+    jwk_n_sha256 = hashlib.sha256(k1["n_jwk_b64url"].encode("ascii")).hexdigest()
+    eq(jwk_n_sha256, "16cefb301f1d7a952bb21644a23356b1618323e36b1c58f1c3d5cd235dab06b8",
+       "与 shade-lab deriveSigningKey 黄金向量 100% 一致（跨仓复用同一张证书）")
+
+    # 不同 .p8 必须派生出完全不同的 RSA 密钥
+    other_scalar = hashlib.sha256(b"another-team-key").digest()
+    k_other = aa.derive_rsa_key_from_scalar(other_scalar)
+    check(k_other["n"] != k1["n"], "不同 .p8 派生出不同的 RSA 模数")
+
+
+def test_ipa_upload_builduploads_flow():
+    section("纯 Python .ipa Info.plist 提取与 ASC buildUploads 分片直传协议")
+
+    import ship as sh
+
+    aa = sh.aa
+    tf = sh.tf
+
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        ipa_path = td / "SuitePro.ipa"
+
+        # 构造带嵌套 PlugIns/Widget.appex/Info.plist + 二进制 bplist00 主 Info.plist 的真实结构 .ipa
+        main_plist = plistlib.dumps({
+            "CFBundleIdentifier": "com.example.suite",
+            "CFBundleShortVersionString": "1.3.0",
+            "CFBundleVersion": "42",
+            "CFBundleDisplayName": "Suite Pro",
+            "MinimumOSVersion": "17.0",
+        }, fmt=plistlib.FMT_BINARY)
+        ext_plist = plistlib.dumps({
+            "CFBundleIdentifier": "com.example.suite.widgets",
+            "CFBundleShortVersionString": "1.3.0",
+            "CFBundleVersion": "42",
+        }, fmt=plistlib.FMT_XML)
+        binary_blob = os.urandom(35000)
+
+        with zipfile.ZipFile(ipa_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            # 故意先把嵌套扩展写前面，确保正则只认顶层 Payload/*.app/Info.plist
+            zf.writestr("Payload/SuitePro.app/PlugIns/Widget.appex/Info.plist", ext_plist)
+            zf.writestr("Payload/SuitePro.app/Info.plist", main_plist)
+            zf.writestr("Payload/SuitePro.app/SuitePro", binary_blob)
+
+        meta = tf.extract_ipa_info(ipa_path)
+        eq(meta["bundleId"], "com.example.suite", "准确提取顶层 .app 的 CFBundleIdentifier（不被嵌套 .appex 干扰）")
+        eq(meta["shortVersion"], "1.3.0", "支持解析二进制格式 bplist00 的 CFBundleShortVersionString")
+        eq(meta["buildVersion"], "42", "提取 CFBundleVersion")
+        eq(meta["appName"], "Suite Pro", "提取 CFBundleDisplayName")
+
+        raw_ipa = ipa_path.read_bytes()
+        total_size = len(raw_ipa)
+        want_sha256 = hashlib.sha256(raw_ipa).hexdigest()
+        split_at = 16384
+
+        api_calls = []
+        put_calls = []
+
+        def mock_api(method, path, tok, body=None):
+            api_calls.append((method, path, tok, body))
+            if method == "GET" and path.startswith("/v1/apps?filter[bundleId]="):
+                return 200, {"data": [{"id": "APP_999", "attributes": {"name": "Suite Pro", "bundleId": "com.example.suite"}}]}
+            if method == "POST" and path == "/v1/buildUploads":
+                return 201, {"data": {"id": "UP_1001", "type": "buildUploads"}}
+            if method == "POST" and path == "/v1/buildUploadFiles":
+                return 201, {
+                    "data": {
+                        "id": "FILE_2002",
+                        "type": "buildUploadFiles",
+                        "attributes": {
+                            "uploadOperations": [
+                                {
+                                    "method": "PUT",
+                                    "url": "https://upload.example.apple.com/part1",
+                                    "offset": 0,
+                                    "length": split_at,
+                                    "requestHeaders": [{"name": "X-Part", "value": "1"}],
+                                },
+                                {
+                                    "method": "PUT",
+                                    "url": "https://upload.example.apple.com/part2",
+                                    "offset": split_at,
+                                    "length": total_size - split_at,
+                                    "requestHeaders": [{"name": "X-Part", "value": "2"}],
+                                },
+                            ]
+                        },
+                    }
+                }
+            if method == "PATCH" and path == "/v1/buildUploadFiles/FILE_2002":
+                return 200, {"data": {"id": "FILE_2002", "attributes": {"uploaded": True}}}
+            return 404, {"errors": [{"title": "unexpected", "detail": f"{method} {path}"}]}
+
+        def mock_put(method, url, chunk_bytes, headers):
+            put_calls.append((method, url, chunk_bytes, headers))
+            return 200
+
+        res = tf.upload_ipa(
+            aa, "FAKE_JWT", ipa_path,
+            api_fn=mock_api, put_chunk_fn=mock_put, quiet=True,
+        )
+
+        eq(res["ok"], True, "upload_ipa 完整四步返回 ok=True")
+        eq(res["chunksUploaded"], 2, "完成 2 个预签名分片上传")
+        eq(len(api_calls), 4, "依次发起 GET apps -> POST buildUploads -> POST buildUploadFiles -> PATCH commit")
+
+        # 核对第 1 步 POST /v1/buildUploads 请求体
+        up_body = api_calls[1][3]["data"]
+        eq(up_body["type"], "buildUploads", "步骤 1 type=buildUploads")
+        eq(up_body["attributes"], {
+            "cfBundleShortVersionString": "1.3.0",
+            "cfBundleVersion": "42",
+            "platform": "IOS",
+        }, "步骤 1 版本号与平台属性精确匹配")
+        eq(up_body["relationships"]["app"]["data"]["id"], "APP_999", "步骤 1 绑定 App ID")
+
+        # 核对第 2 步 POST /v1/buildUploadFiles 请求体
+        f_body = api_calls[2][3]["data"]
+        eq(f_body["attributes"], {
+            "assetType": "ASSET",
+            "fileName": "SuitePro.ipa",
+            "fileSize": total_size,
+            "uti": "com.apple.ipa",
+        }, "步骤 2 声明 ASSET / com.apple.ipa 与准确字节数")
+        eq(f_body["relationships"]["buildUpload"]["data"]["id"], "UP_1001", "步骤 2 关联 buildUpload ID")
+
+        # 核对第 3 步分片字节拼接与请求头透传
+        eq(len(put_calls), 2, "调用了 2 次分片 PUT")
+        eq(put_calls[0][3].get("X-Part"), "1", "分片 1 requestHeaders 正确透传")
+        eq(put_calls[1][3].get("X-Part"), "2", "分片 2 requestHeaders 正确透传")
+        eq(put_calls[0][2] + put_calls[1][2], raw_ipa, "全部分片按 offset/length 重组后与原 IPA 逐字节一致")
+
+        # 核对第 4 步 PATCH 提交校验和
+        c_body = api_calls[3][3]["data"]
+        eq(c_body["id"], "FILE_2002", "步骤 4 PATCH 目标 ID 正确")
+        eq(c_body["attributes"]["uploaded"], True, "步骤 4 标记 uploaded=True")
+        eq(c_body["attributes"]["sourceFileChecksums"]["file"], {
+            "hash": want_sha256,
+            "algorithm": "SHA_256",
+        }, "步骤 4 提交准确的 SHA_256 sourceFileChecksums")
+
+
+def test_json_agent_outputs_and_workflow_template():
+    section("--json 结构化输出（doctor / status / logs）与现代化 ios.yml 模板")
+
+    import ship as sh
+
+    tf = sh.tf
+
+    # 1. doctor --json 在缺工程目录和正常工程目录都必须输出纯净可解析 JSON（零 ANSI 干扰）
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        shutil.copytree(HERE, td / "tools")
+        r_empty = subprocess.run(
+            [sys.executable, str(td / "tools" / "ship.py"), "doctor", "--json"],
+            capture_output=True, text=True, errors="replace", cwd=str(td),
+        )
+        eq(r_empty.returncode, 1, "空目录 doctor --json 返回退出码 1")
+        parsed_empty = json.loads(r_empty.stdout)
+        eq(parsed_empty["ok"], False, "空目录 doctor --json ok=False")
+        check(len(parsed_empty["blockers"]) >= 1, "空目录 doctor --json 给出结构化 blocker")
+
+    # 2. status --json 结构化输出（用假 aa 对象离线验证）
+    class FakeAA:
+        @staticmethod
+        def api(method, path, _tok, body=None):
+            if "/v1/builds?" in path:
+                return 200, {"data": [{
+                    "id": "B1",
+                    "attributes": {
+                        "version": "9",
+                        "processingState": "VALID",
+                        "expirationDate": "2027-03-01T00:00:00Z",
+                    },
+                }]}
+            if "/v1/betaGroups?" in path:
+                return 200, {"data": [{
+                    "id": "G1",
+                    "attributes": {"name": "内部测试", "isInternalGroup": True},
+                }]}
+            if "/v1/betaGroups/G1?include=" in path:
+                return 200, {
+                    "data": {"id": "G1"},
+                    "included": [
+                        {"type": "builds", "attributes": {"version": "9"}},
+                        {"type": "betaTesters", "attributes": {"email": "dev@example.com"}},
+                    ],
+                }
+            if "/v1/betaAppLocalizations?" in path:
+                return 200, {"data": [{"id": "L1"}]}
+            return 200, {"data": []}
+
+        @staticmethod
+        def api_err(r):
+            return str(r)
+
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        tf.cmd_status(
+            FakeAA(), "TOK",
+            {"id": "A1", "attributes": {"name": "Demo", "bundleId": "com.example.demo"}},
+            as_json=True,
+        )
+    st_json = json.loads(buf.getvalue())
+    eq((st_json["ok"], st_json["readyToInstall"], st_json["hasBetaLocalization"]),
+       (True, True, True), "status --json 准确计算 readyToInstall=True")
+    eq(st_json["builds"][0]["version"], "9", "status --json 包含构建列表")
+    eq(st_json["internalGroups"][0]["testers"], ["dev@example.com"], "status --json 包含内部组测试员")
+
+    # 3. logs --json（模拟 gh 返回失败步骤日志）
+    orig_gh = sh.gh
+    try:
+        def fake_gh(*args, check=False):
+            if args[:2] == ("run", "list"):
+                return 0, json.dumps([{"databaseId": 778899, "conclusion": "failure", "status": "completed"}]), ""
+            if args[:2] == ("run", "view"):
+                sample_log = (
+                    "build\t上传到 TestFlight\t2026-11-01T01:00:01.000Z ERROR ITMS-90022: Missing required icon\n"
+                    "build\t上传到 TestFlight\t2026-11-01T01:00:02.000Z upload failed\n"
+                )
+                return 0, sample_log, ""
+            return 1, "", "unexpected"
+
+        sh.gh = fake_gh
+        import argparse
+        log_args = argparse.Namespace(run_id="", all=False, no_hints=False, tail=20, json=True)
+        lbuf = io.StringIO()
+        with contextlib.redirect_stdout(lbuf):
+            rc_log = sh.cmd_logs(log_args)
+        eq(rc_log, 0, "cmd_logs --json 返回 0")
+        log_json = json.loads(lbuf.getvalue())
+        eq((log_json["ok"], log_json["runId"], log_json["conclusion"]),
+           (True, "778899", "failure"), "logs --json 返回 runId 与 conclusion")
+        check(any(h["signature"] == "90022" for h in log_json["hits"]),
+              "logs --json 自动提取命中的 90022 病因与修法")
+    finally:
+        sh.gh = orig_gh
+
+    # 4. 检查现代化 template/.github/workflows/ios.yml 的关键升级点
+    wf_path = HERE.parent / "template" / ".github" / "workflows" / "ios.yml"
+    if wf_path.is_file():
+        wf_txt = wf_path.read_text(encoding="utf-8")
+        check('if [ -f "project.yml" ]' in wf_txt, "ios.yml 仅在存在 project.yml 时运行 xcodegen")
+        for wwdr in ("AppleWWDRCAG3.cer", "AppleWWDRCAG4.cer", "AppleWWDRCAG5.cer", "AppleWWDRCAG6.cer"):
+            check(wwdr in wf_txt, f"ios.yml 导入中间证书 {wwdr}")
+        check("Library/MobileDevice/Provisioning Profiles" in wf_txt,
+              "ios.yml 安装描述文件到传统 MobileDevice 目录")
+        check("Library/Developer/Xcode/UserData/Provisioning Profiles" in wf_txt,
+              "ios.yml 同时安装 <UUID>.mobileprovision 到 Xcode 16/26 新目录")
+        check("IOS_EXTRA_PROFILES_JSON" in wf_txt, "ios.yml 支持多 Target IOS_EXTRA_PROFILES_JSON")
+        check("tools/testflight.py upload" in wf_txt, "ios.yml 优先使用纯 Python buildUploads 上传")
+
+
 def test_packaging_and_skill():
-    section("pyproject.toml 打包入口与 SKILL.md")
+    section("pyproject.toml v0.3.0 打包入口、文档密码学校正与 SKILL.md")
 
     root = HERE.parent
     pyproject = root / "pyproject.toml"
     skill_md = root / "SKILL.md"
     cli_py = root / "ios_ship" / "cli.py"
 
-    # 当 tools/ 被单独拷进别的工程时，上层可能没有 pyproject.toml，跳过即可
     if not pyproject.exists():
         check(True, "跳过：当前在独立 tools 副本中运行")
         return
 
     py_txt = pyproject.read_text(encoding="utf-8")
     check('name = "ios-ship"' in py_txt, "pyproject.toml 声明包名 ios-ship")
+    check('version = "0.3.0"' in py_txt, "pyproject.toml 版本号已升至 0.3.0")
     check('ios-ship = "ios_ship.cli:main"' in py_txt, "pyproject.toml 声明 ios-ship CLI 入口")
     check(cli_py.is_file(), "ios_ship/cli.py 存在")
 
@@ -727,12 +1515,22 @@ def test_packaging_and_skill():
         capture_output=True, text=True, errors="replace", cwd=str(root),
     )
     eq(r.returncode, 0, "python -m ios_ship.cli --help 退出码 0")
-    check("doctor" in r.stdout and "setup" in r.stdout, "ios_ship.cli 转发 ship.py 帮助")
+    for sub in ("doctor", "setup", "cert-export", "upload"):
+        check(sub in r.stdout, f"ios_ship.cli 帮助包含 {sub}")
 
     check(skill_md.is_file(), "根目录提供 AI Agent SKILL.md")
     sk_txt = skill_md.read_text(encoding="utf-8")
-    for must in ("name: ios-ship", "--reuse-cert", "doctor", "secrets", "logs", "status"):
-        check(must in sk_txt, f"SKILL.md 覆盖关键指引 {must}")
+    for must in ("name: ios-ship", "--reuse-cert", "--derive-key", "--json",
+                 "cert-export", "upload", "xcodeproj"):
+        check(must in sk_txt, f"SKILL.md 覆盖 v0.3.0 关键指引 {must}")
+
+    # 确保旧文档里把证书私钥误写成 EC 私钥的表述已全部修正为 RSA-2048
+    for doc_rel in ("README.md", "docs/architecture.md", "docs/why.md"):
+        doc_p = root / doc_rel
+        if doc_p.is_file():
+            d_txt = doc_p.read_text(encoding="utf-8")
+            check("生成 EC 私钥" not in d_txt and "EC 私钥 → CSR" not in d_txt,
+                  f"{doc_rel} 已修正证书私钥说明为 RSA-2048")
 
 
 def main():
@@ -758,6 +1556,13 @@ def main():
         test_tracked_secrets,
         test_logs_parsing,
         test_multitarget_extensions,
+        test_find_p8_and_pem_base64,
+        test_png_icon_precheck,
+        test_native_xcodeproj_multitarget_and_bump,
+        test_cms_mobileprovision_and_cert_export,
+        test_derive_key_determinism,
+        test_ipa_upload_builduploads_flow,
+        test_json_agent_outputs_and_workflow_template,
         test_packaging_and_skill,
     ]
 

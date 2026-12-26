@@ -59,14 +59,19 @@ payload: {"iss":"<Issuer ID>","iat":<now>,"exp":<now+900>,"aud":"appstoreconnect
 ```
 `profileContent` 是 base64 的 `.mobileprovision`。
 
-### 构建
+### 构建与跨平台纯 HTTP 上传（`buildUploads`，ASC API v4.1+）
 
 | 用途 | 请求 |
 |---|---|
 | 最新几个 build | `GET /v1/builds?filter[app]={appId}&sort=-version&limit=10` |
 | 单个 build | `GET /v1/builds/{id}?include=betaAppReviewSubmission` |
+| 创建上传会话 | `POST /v1/buildUploads`（`cfBundleShortVersionString`, `cfBundleVersion`, `platform: IOS`, `relationships.app`） |
+| 预约 IPA 文件与分片地址 | `POST /v1/buildUploadFiles`（`assetType: ASSET`, `uti: com.apple.ipa`, `fileName`, `fileSize`）→ 返回 `uploadOperations` |
+| 上传二进制分片 | 按每个 `uploadOperation` 的 `method` (`PUT`)、`url`、`offset`、`length`、`requestHeaders` 发送字节流 |
+| 提交完成与校验和 | `PATCH /v1/buildUploadFiles/{id}`（`uploaded: true`, `sourceFileChecksums.file: {algorithm: "SHA_256", hash}`） |
 
 关键属性：`version`（build 号）、`processingState`（`PROCESSING` / `VALID` / `INVALID`）、`expirationDate`（90 天）、`expired`。
+`ship.py upload <file.ipa>` 与 `testflight.py upload <file.ipa>` 已用纯 Python 标准库完整实现 `buildUploads` 分片直传。
 
 ### TestFlight 分发
 

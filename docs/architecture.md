@@ -48,7 +48,7 @@
 理由：在 Windows 上让一个新手装 Python 已经够难了，再加一句 `pip install -r requirements.txt` 会多出一整类失败（网络、代理、pip 版本、venv 忘了激活）。所以：
 
 - 能用标准库解决的一律用标准库 —— 包括手搓 PTP 容器、手搓 JWT、用正则读 `project.yml` 而不是引入 PyYAML
-- 无法绕过的只有一件事：EC 私钥、CSR、PKCS#12 这些密码学操作，标准库没有。`cryptography` 是唯一选择
+- 无法绕过的只有一件事：RSA-2048 私钥（API JWT 鉴权为 ES256）、CSR、PKCS#12 这些密码学操作，标准库没有。`cryptography` 是唯一选择
 - 依赖检查放在 `ship.py deps` 里，清单写在代码的 `DEPS` 常量而不是文档里（文档会过期，代码不会）
 
 `init` 和 `secrets` 是纯标准库，即使 `cryptography` 没装也能跑。`ship.cmd` 因此能直接双击，不需要先激活任何环境。
@@ -83,21 +83,21 @@
 一次跑完六步，每步都是幂等的（已存在就跳过，除非 `--force`）：
 
 ```
-生成 EC 私钥 (P-256)
-   ↓  openssl
+生成（或从 .p8 通过 HMAC-DRBG 确定性派生）RSA-2048 私钥（API JWT 鉴权为 ES256）
+   ↓  cryptography
 CSR（base64 PEM）
-   ↓  POST /v1/certificates  { certificateType: DISTRIBUTION, csrContent }
+   ↓  POST /v1/certificates  { certificateType: DISTRIBUTION, csrContent }（或按公钥自动复用）
 证书（base64 DER）
-   ↓  openssl x509 -inform DER
+   ↓  保存 DER
 distribution.cer
    ↓  openssl pkcs12 -export  ← 3DES + SHA1，见坑 1
-distribution.p12  (friendly name = "Apple Distribution: <名字> (<TEAMID>)")
+distribution.p12  (friendly name = "<名字> Distribution")
    ↓  POST /v1/bundleIds
-Bundle ID
-   ↓  POST /v1/profiles  { profileType: IOS_APP_STORE }
-distribution.mobileprovision
+Bundle ID（主包 + 全部扩展）
+   ↓  POST /v1/profiles  { profileType: IOS_APP_STORE } + plistlib CMS 权限核验
+distribution.mobileprovision（及 profiles/<bundleId>.mobileprovision）
    ↓  全部 base64
-secrets.txt（8 个键）
+secrets.txt（单包 8 个键；多 Target 额外附带 IOS_EXTRA_PROFILES_JSON）
 ```
 
 **`--reuse-cert` 的核心是公钥比对**，不是「复制文件」：
@@ -143,7 +143,8 @@ secrets.txt（8 个键）
 1. 命令行参数           ship.py setup --bundle-id com.x.y
 2. ship.config.json     显式配置，ios/ 或项目根都能放
 3. project.yml 推断     用正则从 XcodeGen 描述里抠
-4. DEFAULTS             全 None，validate() 会报缺
+4. *.xcodeproj 推断     用标准库从 project.pbxproj / .xcconfig / .xcscheme / .entitlements 抠
+5. DEFAULTS             全 None，validate() 会报缺
 ```
 
 不引入 PyYAML：`project.yml` 是固定格式的项目自有配置，正则足够。少一个依赖，`ship.cmd` 就少一条失败路径。
