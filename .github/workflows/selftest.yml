@@ -14,13 +14,17 @@ on:
 
 jobs:
   selftest:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
-        # 3.9 是 README 承诺的最低版本，别让它在无人知晓的情况下坏掉
-        python-version: ["3.9", "3.12"]
+        # 3.9 是 README 承诺的最低版本（Ubuntu 26.04 已移除 EOL 3.9 预编译包，故在 ubuntu-24.04 测 3.9）
+        include:
+          - python-version: "3.9"
+            os: ubuntu-24.04
+          - python-version: "3.12"
+            os: ubuntu-latest
 
     steps:
       - uses: actions/checkout@v7
