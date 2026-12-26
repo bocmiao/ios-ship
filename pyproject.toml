@@ -1,0 +1,55 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ios-ship"
+version = "0.2.0"
+description = "Ship iOS apps to TestFlight without a Mac (App Store Connect API + GitHub Actions)"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.9"
+authors = [
+  { name = "bocmiao" }
+]
+keywords = ["ios", "testflight", "app-store-connect", "xcodegen", "github-actions", "signing"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: Apache Software License",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.9",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Software Development :: Build Tools",
+]
+dependencies = [
+  "cryptography>=41.0.0",
+]
+
+[project.optional-dependencies]
+icon = [
+  "pillow>=10.0.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/bocmiao/ios-ship"
+Repository = "https://github.com/bocmiao/ios-ship"
+Issues = "https://github.com/bocmiao/ios-ship/issues"
+
+[project.scripts]
+ios-ship = "ios_ship.cli:main"
+
+[tool.setuptools]
+packages = ["ios_ship", "ios_ship._tools"]
+include-package-data = true
+
+[tool.setuptools.package-dir]
+"ios_ship" = "ios_ship"
+"ios_ship._tools" = "tools"
+
+[tool.setuptools.package-data]
+"ios_ship._tools" = ["*.py", "*.cmd"]

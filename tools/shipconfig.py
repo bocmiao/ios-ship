@@ -44,6 +44,7 @@
 """
 
 import json
+import plistlib
 import re
 from pathlib import Path
 
@@ -59,6 +60,7 @@ DEFAULTS = {
     "feedbackEmail": None,
     "testflightDescription": None,
     "testflightWhatsNew": None,
+    "extensions": None,
 }
 
 # 这些缺了就没法跑
@@ -73,11 +75,125 @@ def _read_json(path):
         return {}
 
 
+def _strip_scalar(val):
+    """剥掉 YAML 标量两侧的空白、行尾注释与引号。"""
+    val = re.sub(r"\s+#.*$", "", val.strip())
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+        return val[1:-1].strip()
+    return val.strip()
+
+
+def _expand_prefix(val, prefix):
+    """展开 XcodeGen 常见的 ${bundleIdPrefix} / $(bundleIdPrefix) 占位。"""
+    if not val or not prefix:
+        return val
+    return (val.replace("${bundleIdPrefix}", prefix)
+               .replace("$(bundleIdPrefix)", prefix))
+
+
+def _split_target_blocks(txt):
+    """把 project.yml 的 targets 段按二级缩进拆成 [(target_name, block_text)]。
+
+    只用标准库逐行切，不依赖 PyYAML，保持零第三方依赖。
+    """
+    lines = txt.splitlines()
+    in_targets = False
+    blocks = []
+    cur_name = None
+    cur_lines = []
+
+    for raw in lines:
+        stripped = raw.strip()
+        if not in_targets:
+            if re.match(r"^targets:\s*(?:#.*)?$", raw):
+                in_targets = True
+            continue
+
+        # 遇到下一个顶层键（0 缩进非空非注释行），结束 targets 段
+        if stripped and not stripped.startswith("#") and not raw.startswith(" "):
+            break
+
+        m = re.match(r"^  ([A-Za-z0-9_.\-]+):\s*(?:#.*)?$", raw)
+        if m:
+            if cur_name is not None:
+                blocks.append((cur_name, "\n".join(cur_lines)))
+            cur_name = m.group(1)
+            cur_lines = []
+        elif cur_name is not None:
+            cur_lines.append(raw)
+
+    if cur_name is not None:
+        blocks.append((cur_name, "\n".join(cur_lines)))
+    return blocks
+
+
+def _extract_app_groups(block, ios_dir):
+    """提取单个 target 的 com.apple.security.application-groups 列表。
+
+    兼容三种常见写法：
+      1. project.yml 内联列表（多行 `- group.xxx`）
+      2. project.yml 行内数组（`[group.xxx, group.yyy]`）
+      3. 引用外部 .entitlements XML plist（`entitlements.path` 或 `CODE_SIGN_ENTITLEMENTS`）
+    """
+    groups = []
+
+    def _add(g):
+        g = _strip_scalar(g)
+        if g and g not in groups:
+            groups.append(g)
+
+    for m in re.finditer(r"^[ \t]*com\.apple\.security\.application-groups:[ \t]*(.*)$",
+                         block, re.M):
+        tail = m.group(1).strip()
+        if tail.startswith("[") and "]" in tail:
+            inner = tail[1:tail.index("]")]
+            for item in inner.split(","):
+                _add(item)
+        elif tail and not tail.startswith("#"):
+            _add(tail)
+        else:
+            # 读取紧随其后的 `- group.xxx` 列表项
+            rest = block[m.end():].splitlines()
+            for ln in rest:
+                if not ln.strip() or ln.lstrip().startswith("#"):
+                    continue
+                item_m = re.match(r"^[ \t]+-\s*(.+)$", ln)
+                if item_m:
+                    _add(item_m.group(1))
+                else:
+                    break
+
+    # 外部 .entitlements 文件兜底
+    ent_paths = []
+    m_ent = re.search(r"^[ \t]*entitlements:\s*\n(?:[ \t]+.*\n)*?[ \t]+path:\s*([^\s#]+)",
+                      block, re.M)
+    if m_ent:
+        ent_paths.append(_strip_scalar(m_ent.group(1)))
+    m_cs = re.search(r"CODE_SIGN_ENTITLEMENTS:\s*([^\s#]+)", block)
+    if m_cs:
+        ent_paths.append(_strip_scalar(m_cs.group(1)))
+
+    for rel in ent_paths:
+        ent_file = Path(ios_dir) / rel
+        if ent_file.is_file():
+            try:
+                pl = plistlib.loads(ent_file.read_bytes())
+                for g in (pl.get("com.apple.security.application-groups") or []):
+                    if isinstance(g, str):
+                        _add(g)
+            except Exception:
+                pass
+
+    return groups
+
+
 def _infer_from_project_yml(ios_dir):
     """从 XcodeGen 的 project.yml 里把能推断的都推断出来。
 
-    这里用正则而不是解析 YAML，因为不引入额外依赖——
+    这里用正则与缩进分块而不是解析 YAML，因为不引入额外依赖——
     project.yml 只是我们自己的配置文件，格式稳定。
+    同时识别多 target 工程里的 app-extension（WidgetKit / ShareExtension 等）
+    及其 PRODUCT_BUNDLE_IDENTIFIER 与 App Groups。
     """
     p = Path(ios_dir) / "project.yml"
     if not p.exists():
@@ -85,33 +201,81 @@ def _infer_from_project_yml(ios_dir):
     txt = p.read_text(encoding="utf-8", errors="replace")
     out = {}
 
-    # scheme：优先 schemes 段的第一个 key，其次 targets 段的第一个 key
-    m = re.search(r"^schemes:\s*$\s*^  (\w+):", txt, re.M)
-    if not m:
-        m = re.search(r"^targets:\s*$\s*^  (\w+):", txt, re.M)
+    m_prefix = re.search(r"^\s*bundleIdPrefix:\s*([\w.\-]+)", txt, re.M)
+    prefix = m_prefix.group(1) if m_prefix else ""
+
+    target_blocks = _split_target_blocks(txt)
+    app_block = ""
+    app_target_name = ""
+    extensions = []
+
+    for t_name, block in target_blocks:
+        m_type = re.search(r"^\s*type:\s*([^\s#]+)", block, re.M)
+        t_type = _strip_scalar(m_type.group(1)) if m_type else ""
+
+        if not app_block and (t_type == "application" or t_type.endswith(".application")):
+            app_block = block
+            app_target_name = t_name
+        elif t_type == "app-extension" or t_type.endswith(".app-extension"):
+            m_bid = re.search(r"PRODUCT_BUNDLE_IDENTIFIER:\s*([^\s#]+)", block)
+            ext_bid = _expand_prefix(_strip_scalar(m_bid.group(1)), prefix) if m_bid else ""
+            m_pt = re.search(r"NSExtensionPointIdentifier:\s*([^\s#]+)", block)
+            ext_pt = _strip_scalar(m_pt.group(1)) if m_pt else ""
+            ext_groups = _extract_app_groups(block, ios_dir)
+
+            ext_info = {
+                "name": t_name,
+                "bundleId": ext_bid,
+                "profileName": f"{t_name} AppStore",
+                "appGroups": ext_groups,
+            }
+            if ext_pt:
+                ext_info["extensionPoint"] = ext_pt
+            extensions.append(ext_info)
+
+    if not app_block and target_blocks:
+        app_target_name, app_block = target_blocks[0]
+
+    primary_txt = app_block or txt
+
+    # scheme：优先 schemes 段的第一个 key，其次主 application target 名
+    m = re.search(r"^schemes:\s*$\s*^  ([\w.\-]+):", txt, re.M)
     if m:
         out["scheme"] = m.group(1)
+    elif app_target_name:
+        out["scheme"] = app_target_name
 
     # xcodeDir 是**源码目录**，不是 target 名——两者经常不同名。
     # （模板里 target 叫 MyApp，但源码放在 App/ 下。）
-    # 真正的来源是 targets 段里 sources 的第一条 path。
-    m = re.search(r"sources:\s*\n\s*-\s*path:\s*([^\s#]+)", txt)
+    # 优先从主 application target 的 sources 取，避免排在前面的扩展 target 抢走。
+    m = re.search(r"sources:\s*\n\s*-\s*path:\s*([^\s#]+)", primary_txt)
+    if not m:
+        m = re.search(r"sources:\s*\n\s*-\s*path:\s*([^\s#]+)", txt)
     if m:
-        out["xcodeDir"] = m.group(1).rstrip("/")
+        out["xcodeDir"] = _strip_scalar(m.group(1)).rstrip("/")
     elif "scheme" in out:
         out["xcodeDir"] = out["scheme"]
 
-    m = re.search(r"PRODUCT_BUNDLE_IDENTIFIER:\s*([\w.\-]+)", txt)
+    m = re.search(r"PRODUCT_BUNDLE_IDENTIFIER:\s*([^\s#]+)", primary_txt)
+    if not m:
+        m = re.search(r"PRODUCT_BUNDLE_IDENTIFIER:\s*([^\s#]+)", txt)
     if m:
-        out["bundleId"] = m.group(1)
+        out["bundleId"] = _expand_prefix(_strip_scalar(m.group(1)), prefix)
 
-    m = re.search(r"CFBundleDisplayName:\s*(.+)", txt)
+    m = re.search(r"CFBundleDisplayName:\s*(.+)", primary_txt)
+    if not m:
+        m = re.search(r"CFBundleDisplayName:\s*(.+)", txt)
     if m:
-        out["appName"] = m.group(1).strip().strip('"').strip("'")
+        out["appName"] = _strip_scalar(m.group(1))
 
-    m = re.search(r"DEVELOPMENT_TEAM:\s*([A-Z0-9]+)", txt)
+    m = re.search(r"DEVELOPMENT_TEAM:\s*([A-Z0-9]+)", primary_txt)
+    if not m:
+        m = re.search(r"DEVELOPMENT_TEAM:\s*([A-Z0-9]+)", txt)
     if m:
         out["teamId"] = m.group(1)
+
+    if extensions:
+        out["extensions"] = extensions
 
     return out
 
@@ -211,6 +375,11 @@ def write_example(path, ios_dir=None):
 
     if sample["scheme"] and not sample["profileName"]:
         sample["profileName"] = f"{sample['scheme']} AppStore"
+
+    # 多 target 工程：检测到 app-extension 时写入 extensions；单 target 保持原样不加空字段
+    if inferred.get("extensions"):
+        sample["extensions"] = inferred["extensions"]
+        filled.append("extensions")
 
     path.write_text(json.dumps(sample, ensure_ascii=False, indent=2) + "\n",
                     encoding="utf-8")

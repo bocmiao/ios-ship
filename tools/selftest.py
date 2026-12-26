@@ -565,6 +565,176 @@ def test_logs_parsing():
     check(all(h.strip() for _s, h in sh.LOG_HINTS), "每条命中都有对应的修法")
 
 
+def test_multitarget_extensions():
+    section("多 Target（app-extension + App Groups）感知")
+
+    import shipconfig as sc
+
+    # 故意把 Widget 扩展写在主 App 前面，确认主 bundleId / xcodeDir 仍取自 application target
+    multi_yml = """
+name: SuiteApp
+options:
+  bundleIdPrefix: com.example.suite
+targets:
+  SuiteWidget:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: SuiteWidget
+    info:
+      properties:
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    entitlements:
+      path: Config/SuiteWidget.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.example.suite
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: ${bundleIdPrefix}.widgets
+  SuiteApp:
+    type: application
+    platform: iOS
+    sources:
+      - path: AppSources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.suite
+        DEVELOPMENT_TEAM: TEAM998877
+        MARKETING_VERSION: "1.2.0"
+        CURRENT_PROJECT_VERSION: "3"
+    info:
+      properties:
+        CFBundleDisplayName: Suite Pro
+  SuiteShare:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: SuiteShare
+    entitlements:
+      path: Config/SuiteShare.entitlements
+    info:
+      properties:
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.share-services
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.suite.share
+  SuiteTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: SuiteTests
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.suite.tests
+schemes:
+  SuiteApp:
+    build:
+      targets:
+        SuiteApp: all
+        SuiteWidget: [running, archive]
+        SuiteShare: [running, archive]
+"""
+    ent_plist = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>com.apple.security.application-groups</key>
+  <array>
+    <string>group.com.example.suite</string>
+    <string>group.com.example.shared</string>
+  </array>
+</dict>
+</plist>
+"""
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        (td / "Config").mkdir()
+        (td / "Config" / "SuiteShare.entitlements").write_text(ent_plist, encoding="utf-8")
+        (td / "project.yml").write_text(multi_yml, encoding="utf-8")
+
+        got = sc._infer_from_project_yml(td)
+        eq(got.get("bundleId"), "com.example.suite", "主 bundleId 取 application target 而非排前面的扩展")
+        eq(got.get("xcodeDir"), "AppSources", "xcodeDir 取 application target 的 sources")
+        eq(got.get("appName"), "Suite Pro", "appName 取 application target")
+        eq(got.get("scheme"), "SuiteApp", "scheme 取 schemes 段")
+
+        exts = got.get("extensions") or []
+        eq(len(exts), 2, "只收集 app-extension，忽略 unit-test target")
+        eq(exts[0]["name"], "SuiteWidget", "第一个扩展名正确")
+        eq(exts[0]["bundleId"], "com.example.suite.widgets", "展开 ${bundleIdPrefix} 后的扩展 Bundle ID")
+        eq(exts[0]["profileName"], "SuiteWidget AppStore", "扩展默认描述文件名")
+        eq(exts[0]["appGroups"], ["group.com.example.suite"], "解析 project.yml 内联 App Groups")
+        eq(exts[0].get("extensionPoint"), "com.apple.widgetkit-extension", "解析 WidgetKit 扩展点")
+
+        eq(exts[1]["name"], "SuiteShare", "第二个扩展名正确")
+        eq(exts[1]["bundleId"], "com.example.suite.share", "ShareExtension Bundle ID")
+        eq(exts[1]["appGroups"], ["group.com.example.suite", "group.com.example.shared"],
+           "从外部 .entitlements plist 读取 App Groups")
+
+        # ship.py init 在多 target 工程下应把 extensions 写进 ship.config.json
+        out_path, filled = sc.write_example(td / "ship.config.json", td)
+        written = json.loads(out_path.read_text(encoding="utf-8"))
+        check("extensions" in filled, "init 报告已填充 extensions")
+        eq(len(written.get("extensions") or []), 2, "ship.config.json 记录了 2 个扩展")
+
+        # 单 target 工程保持向后兼容：不写空的 extensions 字段
+        single_td = td / "single"
+        single_td.mkdir()
+        (single_td / "project.yml").write_text(
+            "name: Solo\ntargets:\n  Solo:\n    type: application\n    sources:\n      - path: App\n"
+            "    settings:\n      base:\n        PRODUCT_BUNDLE_IDENTIFIER: com.example.solo\n",
+            encoding="utf-8",
+        )
+        s_out, _ = sc.write_example(single_td / "ship.config.json", single_td)
+        s_data = json.loads(s_out.read_text(encoding="utf-8"))
+        check("extensions" not in s_data, "单 target 的 ship.config.json 不冗余写入 extensions")
+
+        # doctor 在本地材料阶段就要报告扩展 target、所需描述文件与 App Groups
+        shutil.copytree(HERE, td / "tools")
+        r_doc = subprocess.run(
+            [sys.executable, str(td / "tools" / "ship.py"), "doctor"],
+            capture_output=True, text=True, errors="replace", cwd=str(td),
+        )
+        check("SuiteWidget" in r_doc.stdout and "SuiteWidget AppStore" in r_doc.stdout,
+              "doctor 报告扩展 target 及其所需描述文件")
+        check("group.com.example.suite" in r_doc.stdout,
+              "doctor 报告扩展关联的 App Groups")
+
+
+def test_packaging_and_skill():
+    section("pyproject.toml 打包入口与 SKILL.md")
+
+    root = HERE.parent
+    pyproject = root / "pyproject.toml"
+    skill_md = root / "SKILL.md"
+    cli_py = root / "ios_ship" / "cli.py"
+
+    # 当 tools/ 被单独拷进别的工程时，上层可能没有 pyproject.toml，跳过即可
+    if not pyproject.exists():
+        check(True, "跳过：当前在独立 tools 副本中运行")
+        return
+
+    py_txt = pyproject.read_text(encoding="utf-8")
+    check('name = "ios-ship"' in py_txt, "pyproject.toml 声明包名 ios-ship")
+    check('ios-ship = "ios_ship.cli:main"' in py_txt, "pyproject.toml 声明 ios-ship CLI 入口")
+    check(cli_py.is_file(), "ios_ship/cli.py 存在")
+
+    r = subprocess.run(
+        [sys.executable, "-m", "ios_ship.cli", "--help"],
+        capture_output=True, text=True, errors="replace", cwd=str(root),
+    )
+    eq(r.returncode, 0, "python -m ios_ship.cli --help 退出码 0")
+    check("doctor" in r.stdout and "setup" in r.stdout, "ios_ship.cli 转发 ship.py 帮助")
+
+    check(skill_md.is_file(), "根目录提供 AI Agent SKILL.md")
+    sk_txt = skill_md.read_text(encoding="utf-8")
+    for must in ("name: ios-ship", "--reuse-cert", "doctor", "secrets", "logs", "status"):
+        check(must in sk_txt, f"SKILL.md 覆盖关键指引 {must}")
+
+
 def main():
     print("ios-ship 离线自测")
     print("=" * 46)
@@ -587,6 +757,8 @@ def main():
         test_generic,
         test_tracked_secrets,
         test_logs_parsing,
+        test_multitarget_extensions,
+        test_packaging_and_skill,
     ]
 
     for t in tests:

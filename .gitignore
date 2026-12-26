@@ -24,6 +24,8 @@ __pycache__/
 *.pyc
 .venv/
 venv/
+*.egg-info/
+dist/
 
 # ---- 系统 ----
 .DS_Store

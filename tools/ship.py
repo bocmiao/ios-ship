@@ -71,7 +71,17 @@ if sys.platform == "win32":
             pass
 
 HERE = Path(__file__).resolve().parent
-IOS_DIR = HERE.parent                      # ios/ 项目根目录
+_ENV_IOS_DIR = os.environ.get("IOS_SHIP_PROJECT_DIR", "").strip()
+IOS_DIR = Path(_ENV_IOS_DIR).resolve() if _ENV_IOS_DIR else HERE.parent  # ios/ 项目根目录
+
+
+def _default_cert_dir():
+    """默认证书目录：直接跑 tools/ship.py 时为 tools/cert；通过 ios-ship 包命令调用时落在目标项目下。"""
+    if not _ENV_IOS_DIR:
+        return HERE / "cert"
+    if (IOS_DIR / "cert").is_dir() and not (IOS_DIR / "tools" / "cert").is_dir():
+        return IOS_DIR / "cert"
+    return IOS_DIR / "tools" / "cert"
 
 
 # ------------------------------------------------------------------ 模块加载
@@ -271,8 +281,8 @@ def resolve_p8(args, secrets, cert_dir):
 
 def api_token(args):
     """签一个 JWT。凭据来源优先级：参数 > cert_dir 里的 secrets.txt。"""
-    secrets = tf.read_secrets(args.cert_dir or None)
-    cert_dir = args.cert_dir or None
+    cert_dir = args.cert_dir or (str(_default_cert_dir()) if _ENV_IOS_DIR else None)
+    secrets = tf.read_secrets(cert_dir)
     p8, why = resolve_p8(args, secrets, cert_dir)
     issuer = args.issuer or secrets.get("ASC_ISSUER_ID")
     key_id = args.key_id or secrets.get("ASC_KEY_ID")
@@ -344,8 +354,8 @@ def cmd_doctor(args):
 
     # ---------- 1. 本地材料
     rep.start("本地材料")
-    secrets = tf.read_secrets(args.cert_dir or None)
-    cert_dir = Path(args.cert_dir) if args.cert_dir else (HERE / "cert")
+    cert_dir = Path(args.cert_dir) if args.cert_dir else _default_cert_dir()
+    secrets = tf.read_secrets(args.cert_dir or (str(cert_dir) if _ENV_IOS_DIR else None))
     note(f"证书材料查找位置：{cert_dir}")
 
     p8, p8_why = resolve_p8(args, secrets, cert_dir)
@@ -416,6 +426,27 @@ def cmd_doctor(args):
                      "需要 <源码目录>/Assets.xcassets/AppIcon.appiconset/ 和 project.yml 里的\n"
                      "ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon（这一行不能少）")
 
+    # 多 Target 扩展（WidgetKit / ShareExtension 等）：提前在本地阶段列出独立签名与 App Groups 要求
+    extensions = args.cfg.get("extensions") or []
+    for ext in extensions:
+        if not isinstance(ext, dict):
+            continue
+        ext_name = ext.get("name") or "Extension"
+        ext_bid = (ext.get("bundleId") or "").strip()
+        ext_prof = (ext.get("profileName") or f"{ext_name} AppStore").strip()
+        ext_groups = [g for g in (ext.get("appGroups") or []) if g]
+        if not ext_bid:
+            rep.bad(f"扩展 Target「{ext_name}」缺少 PRODUCT_BUNDLE_IDENTIFIER",
+                    fix="在 project.yml 对应 app-extension target 下补上 PRODUCT_BUNDLE_IDENTIFIER")
+        elif args.bundle_id and not ext_bid.startswith(args.bundle_id + "."):
+            rep.bad(f"扩展「{ext_name}」的 Bundle ID（{ext_bid}）不是主包 {args.bundle_id}.* 的子前缀",
+                    fix=f"Apple 要求内嵌扩展的 Bundle ID 必须以 {args.bundle_id}. 开头")
+        else:
+            detail = f"{ext_bid} · 需独立描述文件「{ext_prof}」"
+            if ext_groups:
+                detail += f" · App Groups: {', '.join(ext_groups)}"
+            rep.ok(f"扩展 Target：{ext_name}", detail)
+
     # ---------- 2. 凭据与账号
     rep.start("凭据与账号")
     # make_jwt 里一 import 就抛 ModuleNotFoundError，把「装个包」这件事
@@ -460,6 +491,22 @@ def cmd_doctor(args):
         # 提前返回的话用户要改一处跑一次，改三处就得跑四轮。
         rep.bad(f"Bundle ID 未注册：{bundle_id}",
                 fix="跑 `ship.py setup` 会自动建；或先在后台 Identifiers 里建一个")
+
+    for ext in extensions:
+        if not isinstance(ext, dict):
+            continue
+        ext_name = ext.get("name") or "Extension"
+        ext_bid = (ext.get("bundleId") or "").strip()
+        ext_prof = (ext.get("profileName") or f"{ext_name} AppStore").strip()
+        if not ext_bid:
+            continue
+        st_e, r_e = aa.api("GET", f"/v1/bundleIds?filter[identifier]={ext_bid}", token)
+        if st_e < 300 and r_e.get("data"):
+            rep.ok(f"扩展 Bundle ID 已注册（{ext_name}）", ext_bid)
+        else:
+            rep.bad(f"扩展 Bundle ID 未注册：{ext_bid}（{ext_name}）",
+                    fix=f"用 --reuse-cert 复用团队证书并为扩展注册 Bundle ID 与描述文件：\n"
+                        f"python tools/apple-auto.py --bundle-id {ext_bid} --profile \"{ext_prof}\" --reuse-cert {cert_dir}")
 
     # ---------- 3. App 记录
     rep.start("App 记录")
@@ -514,6 +561,26 @@ def cmd_doctor(args):
     else:
         rep.warn(f"没找到匹配「{args.profile}」的描述文件",
                  fix="跑 `ship.py setup` 生成；若 CI 里用的是别的名字，用 --profile 指定")
+
+    for ext in extensions:
+        if not isinstance(ext, dict):
+            continue
+        ext_name = ext.get("name") or "Extension"
+        ext_bid = (ext.get("bundleId") or "").strip()
+        ext_prof = (ext.get("profileName") or f"{ext_name} AppStore").strip()
+        ext_prefix = ext_prof.split()[0] if ext_prof else ext_name
+        ext_matches = [
+            p for p in profs
+            if (p["attributes"].get("name") or "") == ext_prof
+            or (p["attributes"].get("name") or "").startswith(ext_prefix)
+        ]
+        if ext_matches:
+            for p in ext_matches:
+                exp = (p["attributes"].get("expirationDate") or "")[:10]
+                rep.ok(f"扩展描述文件：{p['attributes']['name']}", f"到期 {exp}")
+        else:
+            rep.warn(f"没找到扩展「{ext_name}」的描述文件「{ext_prof}」",
+                     fix=f"多 Target 归档要求每个 app-extension 各配一份 App Store 描述文件（Bundle ID: {ext_bid or '?'}）")
 
     # ---------- 6. 构建与分发
     rep.start("构建与分发")
@@ -610,7 +677,7 @@ def cmd_setup(args):
     """转调 apple-auto.py。它已经把整条证书链做完了，这里只负责把参数对齐。"""
     # --cert-dir 要真的生效：doctor 用它找材料，setup 却写死 tools/cert 的话，
     # 用户指定了目录会两边对不上（材料写进 A、体检去 B 找）。
-    out_dir = Path(args.cert_dir) if args.cert_dir else (HERE / "cert")
+    out_dir = Path(args.cert_dir) if args.cert_dir else _default_cert_dir()
     argv = [
         sys.executable, str(HERE / "apple-auto.py"),
         "--bundle-id", args.bundle_id,
@@ -639,7 +706,7 @@ def cmd_secrets(args):
     用 `gh secret set` 一次性写，免去在网页上一个个复制粘贴——
     八个值里有三个是几千字符的 base64，手动贴极容易漏字符。
     """
-    secrets = tf.read_secrets(args.cert_dir or None)
+    secrets = tf.read_secrets(args.cert_dir or (str(_default_cert_dir()) if _ENV_IOS_DIR else None))
     if not secrets:
         bad("没有 cert/secrets.txt，先跑 `ship.py setup`")
         return 1
@@ -745,7 +812,8 @@ def cmd_new(args):
     而 Windows 的 cmd 里没有 cp，`<...>` 还会被当成重定向符。
     `new` 只用 Python 标准库，三个平台都能跑。
     """
-    tpl = HERE.parent / "template"
+    _env_tpl = os.environ.get("IOS_SHIP_TEMPLATE_DIR", "").strip()
+    tpl = Path(_env_tpl) if _env_tpl else (HERE.parent / "template")
     if not tpl.is_dir():
         bad("找不到 template 目录", str(tpl))
         note("`new` 要在 clone 下来的仓库里跑：")
