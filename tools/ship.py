@@ -17,13 +17,14 @@
 与现成 `.xcodeproj`（原生 Xcode / Capacitor / Flutter / React Native），支持多 Target
 扩展自动签名与 CMS 描述文件权限本地核验，并内置跨平台纯 Python `.ipa` 直传。
 
-## 十二个子命令
+## 十三个子命令
 
     ship.py new          从 template 建一个新项目（复制 + 改名一次做完）
     ship.py rename       一次改完工程名与 Bundle ID（11 处，手工改必漏）
     ship.py doctor       全面体检，只读，不改变任何东西（支持 --json）
     ship.py setup        首次配置：证书 + p12 + 主包/扩展描述文件 + 权限核验 + secrets.txt
     ship.py cert-export  导出干净的 .p12 + .mobileprovision 证书包（供 uni-app / Flutter / rcodesign 用）
+    ship.py icp-info     提取国内阿里云/腾讯云 APP 备案所需的公钥与 SHA-1/MD5 指纹（支持 --json）
     ship.py secrets      把 secrets.txt 里的值写进 GitHub 仓库
     ship.py upload       纯 Python 跨平台直传 .ipa 到 TestFlight（无需 Mac / Fastlane，可选 --attach）
     ship.py release      发版：build 号 +1 → 推送 → 触发构建 → 等 VALID → 挂进测试组
@@ -45,6 +46,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zipfile
 from pathlib import Path
 
 # Windows 控制台默认按 GBK(cp936) 解码管道输出，而 Python 3 往管道写 UTF-8，
@@ -268,20 +270,42 @@ def _inspect_png_icon(png_path):
 
 
 def _locate_appiconset(ios_dir, cfg):
-    """定位主应用的 Assets.xcassets/AppIcon.appiconset 目录。"""
+    """定位主应用的 Assets.xcassets/AppIcon.appiconset 目录。
+
+    优先在主应用源码目录（含 Resources/Assets.xcassets 等子层级）内查找，
+    避免多 Target 工程被排在字母序前面的扩展目录阴影覆盖。
+    """
     ios_dir = Path(ios_dir)
     xcode_dir = cfg.get("xcodeDir") or cfg.get("scheme")
     if xcode_dir:
-        cand = ios_dir / xcode_dir / "Assets.xcassets" / "AppIcon.appiconset"
-        if cand.is_dir():
-            return cand
-    # 针对 Capacitor / Flutter / 原生嵌套目录做兜底搜索（排除 Pods / build / DerivedData）
+        xroot = ios_dir / xcode_dir
+        for direct in (
+            xroot / "Assets.xcassets" / "AppIcon.appiconset",
+            xroot / "Resources" / "Assets.xcassets" / "AppIcon.appiconset",
+        ):
+            if direct.is_dir():
+                return direct
+        if xroot.is_dir():
+            try:
+                for hit in sorted(xroot.rglob("AppIcon.appiconset")):
+                    if hit.is_dir() and "pods" not in {pt.lower() for pt in hit.parts}:
+                        return hit
+            except Exception:
+                pass
+
+    # 针对 Capacitor / Flutter / 原生嵌套目录做兜底搜索（排除 Pods / build / DerivedData / 扩展与测试目录）
+    ext_names_low = {
+        str(e.get("name") or "").lower()
+        for e in (cfg.get("extensions") or [])
+        if isinstance(e, dict) and e.get("name")
+    }
+    skip_tokens = {"pods", "build", "deriveddata", ".git", "node_modules", "watch", "tests", "uitests"} | ext_names_low
     try:
         for hit in sorted(ios_dir.rglob("AppIcon.appiconset")):
             if not hit.is_dir():
                 continue
             low_parts = {pt.lower() for pt in hit.parts}
-            if low_parts & {"pods", "build", "deriveddata", ".git", "node_modules", "watch"}:
+            if low_parts & skip_tokens:
                 continue
             return hit
     except Exception:
@@ -289,6 +313,32 @@ def _locate_appiconset(ios_dir, cfg):
     if xcode_dir:
         return ios_dir / xcode_dir / "Assets.xcassets" / "AppIcon.appiconset"
     return None
+
+
+def _scan_unconfigured_swift_app_groups(ios_dir):
+    """在 Swift 源码中扫描疑似使用了 UserDefaults(suiteName: "group.xxx") 的 App Group 标识。"""
+    found = []
+    skip_dirs = {"pods", "build", "deriveddata", ".git", "node_modules", "evidence", "tools"}
+    group_lit_re = re.compile(r'"(group\.[A-Za-z0-9_.\-]+)"')
+    scanned = 0
+    try:
+        for sf in sorted(Path(ios_dir).rglob("*.swift")):
+            low_parts = {pt.lower() for pt in sf.parts}
+            if low_parts & skip_dirs or any(pt.lower().endswith("tests") for pt in sf.parts):
+                continue
+            scanned += 1
+            if scanned > 250:
+                break
+            txt = sf.read_text(encoding="utf-8", errors="replace")
+            if "UserDefaults(suiteName:" not in txt and "containerURL(forSecurityApplicationGroupIdentifier:" not in txt:
+                continue
+            for m in group_lit_re.finditer(txt):
+                gid = m.group(1)
+                if gid not in found:
+                    found.append(gid)
+    except Exception:
+        pass
+    return found
 
 
 # ------------------------------------------------------------------ p8 与 JWT 解析
@@ -653,8 +703,38 @@ def cmd_doctor(args):
                      "需要 <源码目录>/Assets.xcassets/AppIcon.appiconset/ 和\n"
                      "ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon")
 
+    # 本地 Swift Package（例如 Capacitor CapApp-SPM、Paperfolio FlatlyCore、QingChiCore）
+    for pkg in (args.cfg.get("localPackages") or []):
+        if not isinstance(pkg, dict):
+            continue
+        p_name = pkg.get("name") or pkg.get("path") or "LocalPackage"
+        p_rel = pkg.get("path") or p_name
+        pkg_manifest = IOS_DIR / p_rel / "Package.swift"
+        if pkg_manifest.is_file():
+            rep.ok(f"本地 Swift Package：{p_name}", f"{p_rel}/Package.swift")
+        else:
+            rep.bad(
+                f"本地 Swift Package 缺失：{p_name}（未找到 {p_rel}/Package.swift）",
+                fix="确认本地 Package 目录已提交进仓库；若是 Capacitor 工程请先运行 `npx cap sync ios`",
+            )
+
+    # Capacitor 工程 Web 静态资源同步检查（避免 App/public 未同步导致云端构建找不到资源或白屏）
+    if args.cfg.get("isCapacitor"):
+        cap_proj_rel = args.cfg.get("xcodeproj") or ""
+        cap_base = (IOS_DIR / cap_proj_rel).parent if cap_proj_rel else IOS_DIR
+        cap_public_idx = cap_base / "App" / "public" / "index.html"
+        if cap_public_idx.is_file():
+            rep.ok("Capacitor Web 资源", str(cap_public_idx.relative_to(IOS_DIR)).replace("\\", "/"))
+        else:
+            rep.warn(
+                "Capacitor Web 静态资源尚未同步（缺 App/public/index.html）",
+                fix="云端 Xcode 归档需要 Web 产物：本地先跑 `npm run build && npx cap sync ios`，\n"
+                    "或在 .github/workflows/ios.yml 编译前加上前端构建与 `npx cap sync ios` 步骤",
+            )
+
     # 多 Target 扩展（WidgetKit / ShareExtension / WatchApp2 等）
     extensions = args.cfg.get("extensions") or []
+    any_configured_groups = bool(args.cfg.get("appGroups"))
     for ext in extensions:
         if not isinstance(ext, dict):
             continue
@@ -663,9 +743,14 @@ def cmd_doctor(args):
         ext_prof = (ext.get("profileName") or f"{ext_name} AppStore").strip()
         ext_groups = [g for g in (ext.get("appGroups") or []) if g]
         ext_icloud = [c for c in (ext.get("icloudContainers") or []) if c]
+        if ext_groups:
+            any_configured_groups = True
         if not ext_bid:
             rep.bad(f"扩展 Target「{ext_name}」缺少 PRODUCT_BUNDLE_IDENTIFIER",
                     fix="在工程配置对应扩展 target 下补上 PRODUCT_BUNDLE_IDENTIFIER")
+        elif sc.has_unresolved_var(ext_bid):
+            rep.bad(f"扩展「{ext_name}」的 Bundle ID 含未展开变量：{ext_bid}",
+                    fix="请设置对应环境变量，或在 ship.config.json 的 extensions 中填入真实 Bundle ID")
         elif args.bundle_id and not ext_bid.startswith(args.bundle_id + "."):
             rep.bad(f"扩展「{ext_name}」的 Bundle ID（{ext_bid}）不是主包 {args.bundle_id}.* 的子前缀",
                     fix=f"Apple 要求内嵌扩展的 Bundle ID 必须以 {args.bundle_id}. 开头")
@@ -687,6 +772,15 @@ def cmd_doctor(args):
                     ext_groups,
                     ext_icloud,
                 )
+
+    if extensions and not any_configured_groups:
+        code_groups = _scan_unconfigured_swift_app_groups(IOS_DIR)
+        if code_groups:
+            rep.warn(
+                f"Swift 代码使用了 App Group（{', '.join(code_groups)}），但工程未绑定 .entitlements",
+                fix="未在 .entitlements 声明 com.apple.security.application-groups 时，真机沙盒会阻止主包与小组件/扩展共享数据。\n"
+                    "如需真机跨进程同步，请为主包与扩展补上 .entitlements 并在 Apple 后台勾选 App Groups。",
+            )
 
     # ---------- 2. 凭据与账号
     rep.start("凭据与账号")
@@ -1186,39 +1280,88 @@ def cmd_cert_export(args):
             pass
         pw_file = str(pw_path)
 
-    # 提取证书指纹（SHA-1 / MD5，国内 App ICP 备案与跨端云打包常需核对）
+    # 提取证书公钥与指纹（国内阿里云 / 腾讯云 APP 备案及跨端云打包即拷即用）
     cert_meta = {
         "teamId": team_id,
         "commonName": "",
         "serialNumber": "",
+        "notBefore": "",
         "expiresAt": "",
+        "sha1Plain": "",
         "sha1Fingerprint": "",
+        "md5Plain": "",
         "md5Fingerprint": "",
+        "sha256Plain": "",
+        "publicKeyAlgorithm": "",
+        "publicKeyBits": 0,
+        "publicKeyBase64": "",
+        "publicKeyPem": "",
+        "publicKeyModulusHex": "",
     }
+    cer_bytes_for_meta = None
     if cer_src.is_file():
-        cer_bytes = cer_src.read_bytes()
-        sha1_hex = hashlib.sha1(cer_bytes).hexdigest().upper()
-        md5_hex = hashlib.md5(cer_bytes).hexdigest().upper()
-        cert_meta["sha1Fingerprint"] = ":".join(sha1_hex[i:i + 2] for i in range(0, len(sha1_hex), 2))
-        cert_meta["md5Fingerprint"] = ":".join(md5_hex[i:i + 2] for i in range(0, len(md5_hex), 2))
-        if check_dep("import cryptography"):
-            try:
-                from cryptography import x509 as _x509
-                c_obj = _x509.load_der_x509_certificate(cer_bytes)
-                cn_list = c_obj.subject.get_attributes_for_oid(_x509.oid.NameOID.COMMON_NAME)
-                if cn_list:
-                    cert_meta["commonName"] = cn_list[0].value
-                cert_meta["serialNumber"] = format(c_obj.serial_number, "X")
-                end_utc = getattr(c_obj, "not_valid_after_utc", None) or c_obj.not_valid_after
-                cert_meta["expiresAt"] = end_utc.date().isoformat()
-            except Exception:
-                pass
+        cer_bytes_for_meta = cer_src.read_bytes()
+    elif prof_src.is_file():
+        try:
+            dev_certs = aa.parse_mobileprovision(prof_src).get("developerCertificates") or []
+            if dev_certs:
+                cer_bytes_for_meta = dev_certs[0]
+        except Exception:
+            pass
+    if cer_bytes_for_meta is None and p12_src.is_file() and check_dep("import cryptography"):
+        try:
+            cer_bytes_for_meta = aa.extract_cer_der_from_p12(p12_src.read_bytes(), p12_password)
+        except Exception:
+            pass
+
+    if cer_bytes_for_meta:
+        try:
+            icp = aa.extract_cert_icp_info(cer_bytes_for_meta)
+            cert_meta.update({
+                "teamId": team_id or icp.get("teamId") or "",
+                "commonName": icp.get("commonName") or "",
+                "serialNumber": icp.get("serialNumber") or "",
+                "notBefore": icp.get("notBefore") or "",
+                "expiresAt": icp.get("expiresAt") or "",
+                "sha1Plain": icp.get("sha1Plain") or "",
+                "sha1Fingerprint": icp.get("sha1Colon") or "",
+                "md5Plain": icp.get("md5Plain") or "",
+                "md5Fingerprint": icp.get("md5Colon") or "",
+                "sha256Plain": icp.get("sha256Plain") or "",
+                "publicKeyAlgorithm": icp.get("publicKeyAlgorithm") or "",
+                "publicKeyBits": icp.get("publicKeyBits") or 0,
+                "publicKeyBase64": icp.get("publicKeyBase64") or "",
+                "publicKeyPem": icp.get("publicKeyPem") or "",
+                "publicKeyModulusHex": icp.get("publicKeyModulusHex") or "",
+            })
+        except Exception:
+            sha1_hex = hashlib.sha1(cer_bytes_for_meta).hexdigest().upper()
+            md5_hex = hashlib.md5(cer_bytes_for_meta).hexdigest().upper()
+            cert_meta["sha1Plain"] = sha1_hex
+            cert_meta["sha1Fingerprint"] = ":".join(sha1_hex[i:i + 2] for i in range(0, len(sha1_hex), 2))
+            cert_meta["md5Plain"] = md5_hex
+            cert_meta["md5Fingerprint"] = ":".join(md5_hex[i:i + 2] for i in range(0, len(md5_hex), 2))
+
+    icp_txt_file = None
+    if cert_meta.get("publicKeyBase64") or cert_meta.get("sha1Plain"):
+        icp_path = export_dir / "icp-beian.txt"
+        icp_path.write_text(
+            _format_icp_beian_text({
+                "bundleId": primary_bid,
+                "teamId": cert_meta.get("teamId") or team_id,
+                "source": str(cer_src if cer_src.is_file() else p12_src),
+                **cert_meta,
+            }),
+            encoding="utf-8",
+        )
+        icp_txt_file = str(icp_path)
 
     summary = {
         "ok": True,
         "exportDir": str(export_dir),
         "p12Path": str(dest_p12),
         "p12PasswordFile": pw_file,
+        "icpBeianFile": icp_txt_file,
         "certificate": cert_meta,
         "profiles": exported_profiles,
     }
@@ -1236,14 +1379,227 @@ def cmd_cert_export(args):
     ok("打包证书 (.p12)", dest_p12.name)
     if pw_file:
         ok("p12 密码文件", pw_file)
+    if icp_txt_file:
+        ok("国内 APP 备案速查单", Path(icp_txt_file).name)
     if cert_meta["sha1Fingerprint"]:
-        note(f"Team ID: {team_id or '?'}  到期: {cert_meta['expiresAt'] or '?'}")
-        note(f"SHA-1 指纹: {cert_meta['sha1Fingerprint']}")
-        note(f"MD5 指纹  : {cert_meta['md5Fingerprint']}")
+        note(f"Team ID: {cert_meta['teamId'] or '?'}  到期: {cert_meta['expiresAt'] or '?'}")
+        note(f"SHA-1（无冒号）: {cert_meta['sha1Plain']}")
+        note(f"SHA-1（带冒号）: {cert_meta['sha1Fingerprint']}")
+        note(f"MD5 指纹      : {cert_meta['md5Fingerprint']}")
     for pf_item in exported_profiles:
         ok(f"描述文件 ({pf_item['bundleId']})",
            f"{Path(pf_item['path']).name} · UUID {pf_item['uuid'] or '?'}")
-    note("可直接用于 HBuilderX/uni-app 云打包、Flutter、Codemagic 或 rcodesign 本地签名。")
+    note("可直接用于 HBuilderX/uni-app 云打包、Flutter、Codemagic、rcodesign 或国内 APP 备案。")
+    return 0
+
+
+# ------------------------------------------------------------------ icp-info（国内阿里云 / 腾讯云 APP 备案提取助手）
+
+def _format_icp_beian_text(info):
+    """格式化一份可直接复制粘贴进阿里云 / 腾讯云 / 工信部 APP 备案后台的纯文本清单。"""
+    lines = [
+        "# iOS APP 备案信息速查单（阿里云 / 腾讯云 / 华为云 / 工信部 ICP 备案即拷即用）",
+        "",
+        f"Bundle ID（包名，填主应用勿填扩展）: {info.get('bundleId') or '(未指定，请核对工程 Bundle ID)'}",
+        f"Team ID（苹果开发者团队号）        : {info.get('teamId') or ''}",
+        f"证书名称                           : {info.get('commonName') or ''}",
+        f"证书序列号 (Hex)                   : {info.get('serialNumber') or ''}",
+        f"证书有效期                         : {info.get('notBefore') or '?'} 至 {info.get('expiresAt') or '?'}",
+        "",
+        "# 1. 证书签名指纹（阿里云/腾讯云输入框若提示「不能含冒号」，复制纯大写无冒号那行）",
+        f"SHA-1（纯大写无冒号 40 位）: {info.get('sha1Plain') or ''}",
+        f"SHA-1（冒号分隔）          : {info.get('sha1Colon') or info.get('sha1Fingerprint') or ''}",
+        f"MD5（纯大写无冒号 32 位）  : {info.get('md5Plain') or ''}",
+        f"MD5（冒号分隔）            : {info.get('md5Colon') or info.get('md5Fingerprint') or ''}",
+        "",
+        "# 2. 公钥 Public Key —— [格式 A] 单行 Base64（无头尾无换行，绝大多数云平台直接填这串）",
+        info.get("publicKeyBase64") or "",
+        "",
+        "# 3. 公钥 Public Key —— [格式 B] 完整 PEM（若云平台要求保留 BEGIN/END 头尾则整块复制）",
+        info.get("publicKeyPem") or "",
+        "",
+        "# 4. 公钥 Public Key —— [格式 C] RSA 模数纯十六进制（Windows 双击 .cer「详细信息→公钥」同款）",
+        info.get("publicKeyModulusHex") or "",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def _extract_cert_from_file(target_path, p12_password=""):
+    """从单个 .cer / .p12 / .mobileprovision / .ipa 文件中提取 (cer_bytes, discovered_bundle_id, discovered_team_id)。"""
+    p = Path(target_path)
+    if not p.is_file():
+        raise FileNotFoundError(f"找不到证书或安装包文件：{p}")
+
+    suf = p.suffix.lower()
+    if suf in (".cer", ".crt", ".der", ".pem"):
+        return p.read_bytes(), "", ""
+
+    if suf in (".p12", ".pfx"):
+        if not check_dep("import cryptography"):
+            raise RuntimeError("读取 .p12 需要 cryptography 库，请先运行 `python tools/ship.py deps`，或改传 .cer / .mobileprovision")
+        return aa.extract_cer_der_from_p12(p.read_bytes(), p12_password), "", ""
+
+    if suf == ".mobileprovision":
+        p_info = aa.parse_mobileprovision(p.read_bytes())
+        certs = p_info.get("developerCertificates") or []
+        if not certs:
+            raise ValueError(f"{p.name} 内没有嵌入 DeveloperCertificates 证书数据")
+        return certs[0], (p_info.get("bundleId") or ""), (p_info.get("teamId") or "")
+
+    if suf == ".ipa":
+        ipa_meta = tf.extract_ipa_info(p)
+        emb_re = re.compile(r"^Payload/[^/]+\.app/embedded\.mobileprovision$")
+        with zipfile.ZipFile(p, "r") as zf:
+            for name in zf.namelist():
+                if emb_re.match(name.replace("\\", "/")):
+                    p_info = aa.parse_mobileprovision(zf.read(name))
+                    certs = p_info.get("developerCertificates") or []
+                    if not certs:
+                        raise ValueError(f"{p.name} 的 embedded.mobileprovision 中缺少证书数据")
+                    return certs[0], (ipa_meta.get("bundleId") or p_info.get("bundleId") or ""), (p_info.get("teamId") or "")
+        raise ValueError(f"{p.name} 内未找到 Payload/*.app/embedded.mobileprovision，无法提取发布证书")
+
+    # 未知后缀：尝试按 X.509 .cer 解析
+    return p.read_bytes(), "", ""
+
+
+def cmd_icp_info(args):
+    """本地读取 Apple 发布证书（.cer / .p12 / .mobileprovision / .ipa），一键输出国内 APP 备案所需的公钥与 SHA-1 指纹。"""
+    as_json = getattr(args, "json", False)
+    cert_dir = Path(args.cert_dir) if args.cert_dir else _default_cert_dir()
+    secrets_map = tf.read_secrets(str(cert_dir))
+    p12_pw = (
+        getattr(args, "p12_password", "")
+        or secrets_map.get("IOS_CERT_PASSWORD")
+        or ""
+    )
+
+    explicit_file = (
+        getattr(args, "cer", "")
+        or getattr(args, "p12", "")
+        or (args.target if getattr(args, "target", "") else "")
+    ).strip()
+
+    cer_bytes = None
+    source_path = ""
+    disc_bid = ""
+    disc_team = ""
+
+    try:
+        if explicit_file:
+            cer_bytes, disc_bid, disc_team = _extract_cert_from_file(explicit_file, p12_pw)
+            source_path = str(Path(explicit_file).resolve())
+        else:
+            # 默认在 cert_dir 中按 distribution.cer -> distribution.p12 -> distribution.mobileprovision 顺序寻找
+            prof_cand = cert_dir / "distribution.mobileprovision"
+            if prof_cand.is_file():
+                try:
+                    pi = aa.parse_mobileprovision(prof_cand.read_bytes())
+                    disc_bid = pi.get("bundleId") or ""
+                    disc_team = pi.get("teamId") or ""
+                except Exception:
+                    pass
+
+            for cand in (
+                cert_dir / "distribution.cer",
+                cert_dir / "distribution.p12",
+                prof_cand,
+            ):
+                if cand.is_file():
+                    cer_bytes, b2, t2 = _extract_cert_from_file(cand, p12_pw)
+                    source_path = str(cand.resolve())
+                    disc_bid = disc_bid or b2
+                    disc_team = disc_team or t2
+                    break
+
+        if not cer_bytes:
+            msg = f"在 {cert_dir} 里没找到 distribution.cer / distribution.p12 / distribution.mobileprovision"
+            fix = "先运行 `python tools/ship.py setup --derive-key` 生成发布证书，或直接传入现成文件：`python tools/ship.py icp-info 你的证书.cer`（支持 .cer / .p12 / .mobileprovision / .ipa）"
+            if as_json:
+                print(json.dumps({"ok": False, "error": msg, "fix": fix}, ensure_ascii=False, indent=2))
+                return 1
+            bad(msg)
+            note(fix)
+            return 1
+
+        icp = aa.extract_cert_icp_info(cer_bytes)
+    except Exception as e:
+        if as_json:
+            print(json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False, indent=2))
+            return 1
+        bad("提取证书备案信息失败", str(e))
+        return 1
+
+    cfg_bid = args.bundle_id or ""
+    if sc.has_unresolved_var(cfg_bid):
+        cfg_bid = ""
+    eff_bid = (getattr(args, "_raw_cli_bundle_id", "") or disc_bid or cfg_bid).strip()
+    eff_team = (icp.get("teamId") or disc_team or secrets_map.get("APPLE_TEAM_ID") or args.cfg.get("teamId") or "").strip()
+
+    payload = {
+        "ok": True,
+        "bundleId": eff_bid,
+        "teamId": eff_team,
+        "source": source_path,
+        **icp,
+    }
+    if eff_team:
+        payload["teamId"] = eff_team
+
+    out_txt_arg = (getattr(args, "export_out", "") or "").strip()
+    if out_txt_arg:
+        out_p = Path(out_txt_arg).expanduser()
+        if out_p.is_dir():
+            out_p = out_p / "icp-beian.txt"
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(_format_icp_beian_text(payload), encoding="utf-8")
+        payload["savedTo"] = str(out_p.resolve())
+
+    if as_json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+
+    h("iOS APP 备案信息提取（阿里云 / 腾讯云 / 工信部 ICP 备案即拷即用）")
+    ok("证书来源", source_path)
+    if payload["commonName"]:
+        ok("证书名称", payload["commonName"])
+    ok("序列号 / 有效期",
+       f"{payload['serialNumber'] or '?'} · {payload['notBefore'] or '?'} 至 {payload['expiresAt'] or '?'}"
+       + (f" · {payload['publicKeyAlgorithm']}" if payload.get("publicKeyAlgorithm") else ""))
+
+    if "distribution" not in (payload["commonName"] or "").lower() and "development" in (payload["commonName"] or "").lower():
+        warn("当前读取的是开发调试证书（Development）！", "国内管局 APP 备案必须使用正式发布证书（Apple Distribution）")
+
+    print()
+    print(f"  {C.B}── 1. 应用标识（备案填主包 Bundle ID，勿填小组件/扩展） ──{C.X}")
+    print(f"  Bundle ID             : {C.G}{eff_bid or '(未检测到，请填主应用 Bundle ID)'}{C.X}")
+    if eff_team:
+        print(f"  Team ID               : {eff_team}")
+
+    print()
+    print(f"  {C.B}── 2. 证书签名指纹（阿里云/腾讯云通常填「纯大写无冒号」40 位） ──{C.X}")
+    print(f"  SHA-1（纯大写无冒号） : {C.G}{payload['sha1Plain']}{C.X}")
+    print(f"  SHA-1（冒号分隔）     : {payload['sha1Colon']}")
+    print(f"  MD5（纯大写无冒号）   : {payload['md5Plain']}")
+    print(f"  MD5（冒号分隔）       : {payload['md5Colon']}")
+
+    print()
+    print(f"  {C.B}── 3. 公钥 Public Key（按备案后台输入框提示复制对应格式） ──{C.X}")
+    print(f"  {C.Y}[格式 A] 单行 Base64（无头尾无换行，阿里云/腾讯云大多数页面直接粘这串）：{C.X}")
+    print(f"  {payload['publicKeyBase64']}")
+    print()
+    print(f"  {C.Y}[格式 B] 完整 PEM（若输入框要求保留 BEGIN/END PUBLIC KEY 头尾则整块复制）：{C.X}")
+    for ln in payload["publicKeyPem"].splitlines():
+        print(f"  {ln}")
+    print()
+    print(f"  {C.Y}[格式 C] 十六进制模数 Modulus（Windows 双击 .cer「详细信息→公钥」同款，512 位 Hex）：{C.X}")
+    print(f"  {payload['publicKeyModulusHex']}")
+    print()
+    if payload.get("savedTo"):
+        ok("已同步保存至文本文件", payload["savedTo"])
+    else:
+        note("提示：粘贴时注意前后不要多带空格；加 `--out icp-beian.txt` 可直接保存为文本文件。")
     return 0
 
 
@@ -1935,17 +2291,18 @@ def main():
   ship.py setup --derive-key
   ship.py setup --reuse-cert ../old/cert
   ship.py cert-export --out ./cert-bundle
+  ship.py icp-info
   ship.py secrets
   ship.py upload ./MyApp.ipa --attach
   ship.py release
 """,
     )
     ap.add_argument("action",
-                    choices=["new", "doctor", "setup", "cert-export", "secrets",
+                    choices=["new", "doctor", "setup", "cert-export", "icp-info", "secrets",
                              "upload", "release", "status", "init", "deps", "rename", "logs"],
                     help="要做什么")
     ap.add_argument("target", nargs="?", default="",
-                    help="new 的目标目录名 / upload 的 .ipa 路径 / cert-export 的导出目录")
+                    help="new 的目标目录名 / upload 的 .ipa 路径 / cert-export 的导出目录 / icp-info 的证书或 IPA 路径")
     ap.add_argument("--app-name", default="", help="工程名（rename / new 用，字母数字下划线）")
     ap.add_argument("--bundle-id", default="", help="不填就从 project.yml / *.xcodeproj / ship.config.json 推断")
     ap.add_argument("--profile", default="", help="描述文件名，默认 <scheme> AppStore")
@@ -1954,18 +2311,24 @@ def main():
     ap.add_argument("--issuer", default="")
     ap.add_argument("--cert-dir", default="", metavar="DIR",
                     help="证书材料目录（含 secrets.txt / distribution.*），默认 tools/cert")
+    ap.add_argument("--cer", default="", metavar="FILE",
+                    help="icp-info 时指定 .cer 证书文件路径")
+    ap.add_argument("--p12", default="", metavar="FILE",
+                    help="icp-info 时指定 .p12 证书文件路径")
+    ap.add_argument("--p12-password", dest="p12_password", default="", metavar="PASS",
+                    help="icp-info 读取外部 .p12 时的密码（默认自动读 secrets.txt）")
     ap.add_argument("--reuse-cert", default="", metavar="DIR",
                     help="复用已有证书目录（含 distribution.key / distribution.cer）")
     ap.add_argument("--derive-key", action="store_true",
                     help="setup 时从 .p8 通过 HMAC-DRBG(SHA-256) 确定性派生 RSA-2048 私钥并自动匹配线上证书")
     ap.add_argument("--out", dest="export_out", default="", metavar="DIR",
-                    help="cert-export 时的输出目录（默认 ./cert-export）")
+                    help="cert-export 的输出目录（默认 ./cert-export）或 icp-info 保存文本路径")
     ap.add_argument("--ipa", default="", metavar="FILE",
                     help="upload 时的 .ipa 文件路径（也可直接作为位置参数传入）")
     ap.add_argument("--attach", action="store_true",
                     help="upload 完成后自动等待 VALID 并挂入内部测试组")
     ap.add_argument("--json", action="store_true",
-                    help="doctor / status / logs / cert-export / upload 输出结构化 JSON")
+                    help="doctor / status / logs / cert-export / icp-info / upload 输出结构化 JSON")
     ap.add_argument("--force", action="store_true", help="setup / init / new 时强制重新生成或覆盖")
     ap.add_argument("--yes", "-y", action="store_true", help="release / deps 时跳过确认")
     ap.add_argument("--dry-run", action="store_true", help="secrets / deps / rename 时只打印不执行")
@@ -2049,37 +2412,50 @@ def main():
             return 1
 
     # ---------- 统一加载配置：命令行 > ship.config.json > project.yml > *.xcodeproj 推断
+    args._raw_cli_bundle_id = args.bundle_id
     cfg = sc.load(IOS_DIR, {"bundleId": args.bundle_id, "profileName": args.profile})
 
     if args.action in ("doctor", "release", "status"):
         missing = sc.validate(cfg)
     elif args.action == "setup":
-        missing = [] if cfg.get("bundleId") else ["bundleId"]
+        missing = [] if (cfg.get("bundleId") and not sc.has_unresolved_var(cfg.get("bundleId"))) else ["bundleId"]
     else:
-        # secrets / cert-export / upload 都不强制要求本地工程配置（upload 直接从 .ipa 内读 Bundle ID）
+        # secrets / cert-export / icp-info / upload 都不强制要求本地工程配置
         missing = []
 
     if missing:
+        unresolved = sc.find_unresolved_fields(cfg)
+        err_msg = f"缺关键配置：{', '.join(missing)}"
+        fix_msg = "跑 `ship.py init` 生成 ship.config.json，或传 --bundle-id com.example.myapp"
+        if unresolved:
+            pairs = ", ".join(f"{k}={v}" for k, v in unresolved.items())
+            err_msg = f"关键配置含未展开的环境变量占位符：{pairs}"
+            fix_msg = (
+                "工程文件使用了环境变量占位（如 ${BUNDLE_ID_PREFIX}），任选一种方式补齐：\n"
+                "  1. 在 ship.config.json 中填入真实的 bundleId\n"
+                "  2. 设置环境变量（例如 BUNDLE_ID_PREFIX=com.yourname.app）或在 .env 中定义\n"
+                "  3. 命令行直接传：--bundle-id com.yourname.app"
+            )
         if args.json:
             print(json.dumps({
                 "ok": False,
                 "exitCode": 1,
-                "error": f"缺关键配置：{', '.join(missing)}",
+                "error": err_msg,
                 "missing": missing,
+                "unresolved": unresolved,
                 "blockers": [{
                     "group": 0,
-                    "message": f"缺关键配置：{', '.join(missing)}",
+                    "message": err_msg,
                     "detail": sc.describe(cfg),
-                    "fix": "跑 `ship.py init` 生成 ship.config.json，或传 --bundle-id com.example.myapp",
+                    "fix": fix_msg,
                 }],
                 "warnings": [],
                 "checks": [],
             }, ensure_ascii=False, indent=2))
             return 1
-        print(f"\n{C.R}缺关键配置：{', '.join(missing)}{C.X}\n")
-        print("  两种补法：")
-        print("    1. 跑 `ship.py init` 生成 ship.config.json，把值填上")
-        print("    2. 用参数临时给：--bundle-id com.example.myapp")
+        print(f"\n{C.R}{err_msg}{C.X}\n")
+        for ln in fix_msg.splitlines():
+            print(f"  {ln}")
         print()
         print(f"  当前的推断结果：{sc.describe(cfg)}")
         return 1
@@ -2111,6 +2487,8 @@ def main():
         return cmd_setup(args)
     if args.action == "cert-export":
         return cmd_cert_export(args)
+    if args.action == "icp-info":
+        return cmd_icp_info(args)
     if args.action == "secrets":
         return cmd_secrets(args)
     if args.action == "upload":

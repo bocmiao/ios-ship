@@ -82,8 +82,8 @@ jobs:
             echo "XCODE_CONTAINER_PATH=$PROJECT.xcodeproj" >> "$GITHUB_ENV"
             xcodebuild -list -project "$PROJECT.xcodeproj"
           else
-            FOUND_WS="$(find . -maxdepth 4 -name "*.xcworkspace" ! -path "*/Pods/*" ! -path "*.xcodeproj/*" | head -n 1)"
-            FOUND_PROJ="$(find . -maxdepth 4 -name "*.xcodeproj" ! -path "*/Pods/*" | head -n 1)"
+            FOUND_WS="$(find . -maxdepth 5 -name "*.xcworkspace" ! -path "*/Pods/*" ! -path "*.xcodeproj/*" ! -path "*/.swiftpm/*" ! -path "*/build/*" ! -path "*/DerivedData/*" ! -path "*/node_modules/*" | head -n 1)"
+            FOUND_PROJ="$(find . -maxdepth 5 -name "*.xcodeproj" ! -path "*/Pods/*" ! -path "*/.swiftpm/*" ! -path "*/build/*" ! -path "*/DerivedData/*" ! -path "*/node_modules/*" | head -n 1)"
             if [ -n "$FOUND_WS" ]; then
               echo "XCODE_CONTAINER_FLAG=-workspace" >> "$GITHUB_ENV"
               echo "XCODE_CONTAINER_PATH=$FOUND_WS" >> "$GITHUB_ENV"
@@ -107,6 +107,7 @@ jobs:
           set -euo pipefail
           KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
           KEYCHAIN_PASS="$(openssl rand -base64 24)"
+          echo "KEYCHAIN_PATH=$KEYCHAIN" >> "$GITHUB_ENV"
 
           security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN"
           security set-keychain-settings -lut 21600 "$KEYCHAIN"
@@ -235,6 +236,7 @@ jobs:
             CODE_SIGN_STYLE=Manual \
             DEVELOPMENT_TEAM="$TEAM_ID" \
             CODE_SIGN_IDENTITY="Apple Distribution" \
+            OTHER_CODE_SIGN_FLAGS="--keychain $KEYCHAIN_PATH" \
             COMPILER_INDEX_STORE_ENABLE=NO \
             "${EXTRA_SIGN_ARGS[@]}"
 

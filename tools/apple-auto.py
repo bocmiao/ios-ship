@@ -587,6 +587,217 @@ def audit_profile_entitlements(profile_info, expected_bundle_id="",
     }
 
 
+# ---------------------------------------------------------------- X.509 证书公钥与指纹提取（国内阿里云/腾讯云 APP 备案即拷即用）
+
+def _parse_asn1_time_date(tag, raw_bytes):
+    """把 ASN.1 UTCTime (0x17) 或 GeneralizedTime (0x18) 转为 YYYY-MM-DD。"""
+    s = raw_bytes.decode("ascii", "replace").strip()
+    if tag == 0x17 and len(s) >= 6 and s[:6].isdigit():
+        yy = int(s[:2])
+        yyyy = (2000 + yy) if yy < 50 else (1900 + yy)
+        return f"{yyyy:04d}-{s[2:4]}-{s[4:6]}"
+    if tag == 0x18 and len(s) >= 8 and s[:8].isdigit():
+        return f"{s[:4]}-{s[4:6]}-{s[6:8]}"
+    return ""
+
+
+def extract_cert_icp_info(raw_cert):
+    """从 Apple Distribution .cer（DER 或 PEM 字节流）提取国内 APP 备案所需的全部密码学字段。
+
+    纯 Python 标准库 ASN.1 解析，无需安装 OpenSSL 或 AppUploader，甚至无 cryptography 也能运行。
+    返回 dict 包含：
+      - commonName, teamId, orgName, serialNumber, notBefore, expiresAt
+      - sha1Plain (40位纯大写无冒号), sha1Colon / sha1Fingerprint (冒号分隔)
+      - md5Plain (32位纯大写无冒号), md5Colon / md5Fingerprint (冒号分隔)
+      - sha256Plain, sha256Colon
+      - publicKeyAlgorithm, publicKeyBits
+      - publicKeyBase64 (单行 SPKI Base64，以 MIIBIjAN... 开头)
+      - publicKeyPem (带 -----BEGIN PUBLIC KEY----- 头尾的完整 PEM)
+      - publicKeyModulusHex (RSA 模数纯大写十六进制，512 字符)
+      - publicKeyPkcs1Hex (PKCS#1 RSAPublicKey DER 纯大写十六进制，以 3082010A... 开头)
+    """
+    if isinstance(raw_cert, (str, os.PathLike)) and not isinstance(raw_cert, bytes):
+        text_cand = str(raw_cert)
+        if "-----BEGIN" in text_cand:
+            raw_bytes = text_cand.encode("utf-8")
+        elif os.path.isfile(text_cand):
+            with open(text_cand, "rb") as f:
+                raw_bytes = f.read()
+        else:
+            raw_bytes = text_cand.encode("utf-8")
+    else:
+        raw_bytes = bytes(raw_cert)
+
+    if b"-----BEGIN" in raw_bytes:
+        m = re.search(
+            rb"-----BEGIN [A-Z0-9 ]*CERTIFICATE-----([\s\S]*?)-----END [A-Z0-9 ]*CERTIFICATE-----",
+            raw_bytes,
+        )
+        if not m:
+            raise ValueError("PEM 证书缺少有效的 CERTIFICATE 头尾")
+        b64_clean = re.sub(rb"[^A-Za-z0-9+/=]", b"", m.group(1))
+        cer_der = base64.b64decode(b64_clean)
+    else:
+        cer_der = raw_bytes
+
+    if len(cer_der) < 64 or cer_der[0] != 0x30:
+        raise ValueError("不是有效的 X.509 DER/PEM 证书文件")
+
+    sha1_plain = hashlib.sha1(cer_der).hexdigest().upper()
+    sha1_colon = ":".join(sha1_plain[i:i + 2] for i in range(0, len(sha1_plain), 2))
+    md5_plain = hashlib.md5(cer_der).hexdigest().upper()
+    md5_colon = ":".join(md5_plain[i:i + 2] for i in range(0, len(md5_plain), 2))
+    sha256_plain = hashlib.sha256(cer_der).hexdigest().upper()
+    sha256_colon = ":".join(sha256_plain[i:i + 2] for i in range(0, len(sha256_plain), 2))
+
+    t_top, top_b, _ = _read_asn1_tlv(cer_der, 0)
+    if t_top != 0x30:
+        raise ValueError("X.509 顶层不是 ASN.1 SEQUENCE")
+    t_tbs, tbs_b, tbs_end = _read_asn1_tlv(cer_der, top_b)
+    if t_tbs != 0x30:
+        raise ValueError("X.509 缺少 TBSCertificate SEQUENCE")
+
+    cur = tbs_b
+    tag, b_off, e_off = _read_asn1_tlv(cer_der, cur)
+    if tag == 0xA0:  # [0] EXPLICIT Version
+        cur = e_off
+        tag, b_off, e_off = _read_asn1_tlv(cer_der, cur)
+
+    if tag != 0x02:
+        raise ValueError("TBSCertificate 缺少 serialNumber")
+    serial_int = int.from_bytes(cer_der[b_off:e_off], "big")
+    serial_hex = format(serial_int, "X")
+    cur = e_off
+
+    # skip signature AlgorithmIdentifier & issuer Name
+    _, _, cur = _read_asn1_tlv(cer_der, cur)
+    _, _, cur = _read_asn1_tlv(cer_der, cur)
+
+    # validity ::= SEQUENCE { notBefore, notAfter }
+    t_val, val_b, cur = _read_asn1_tlv(cer_der, cur)
+    not_before = ""
+    expires_at = ""
+    if t_val == 0x30 and val_b < cur:
+        t_nb, nb_b, nb_e = _read_asn1_tlv(cer_der, val_b)
+        not_before = _parse_asn1_time_date(t_nb, cer_der[nb_b:nb_e])
+        if nb_e < cur:
+            t_na, na_b, na_e = _read_asn1_tlv(cer_der, nb_e)
+            expires_at = _parse_asn1_time_date(t_na, cer_der[na_b:na_e])
+
+    # subject ::= SEQUENCE of RelativeDistinguishedName (SET of AttributeTypeAndValue)
+    t_sub, sub_b, cur = _read_asn1_tlv(cer_der, cur)
+    common_name = ""
+    team_id = ""
+    org_name = ""
+    if t_sub == 0x30:
+        p_rdn = sub_b
+        while p_rdn < cur:
+            t_set, set_b, set_e = _read_asn1_tlv(cer_der, p_rdn)
+            p_rdn = set_e
+            if t_set != 0x31:
+                continue
+            p_atv = set_b
+            while p_atv < set_e:
+                t_seq, seq_b, seq_e = _read_asn1_tlv(cer_der, p_atv)
+                p_atv = seq_e
+                if t_seq != 0x30:
+                    continue
+                t_oid, oid_b, oid_e = _read_asn1_tlv(cer_der, seq_b)
+                if t_oid != 0x06 or oid_e >= seq_e:
+                    continue
+                oid_raw = cer_der[oid_b:oid_e]
+                _, val_b2, val_e2 = _read_asn1_tlv(cer_der, oid_e)
+                val_str = cer_der[val_b2:val_e2].decode("utf-8", "replace").strip()
+                if oid_raw == b"\x55\x04\x03" and not common_name:       # 2.5.4.3 CN
+                    common_name = val_str
+                elif oid_raw == b"\x55\x04\x0b" and not team_id:         # 2.5.4.11 OU (Apple Team ID)
+                    team_id = val_str
+                elif oid_raw == b"\x55\x04\x0a" and not org_name:        # 2.5.4.10 O
+                    org_name = val_str
+
+    # subjectPublicKeyInfo ::= SEQUENCE { algorithm, subjectPublicKey BIT STRING }
+    if cur >= tbs_end:
+        raise ValueError("TBSCertificate 缺少 SubjectPublicKeyInfo")
+    spki_start = cur
+    t_spki, spki_b, spki_end = _read_asn1_tlv(cer_der, cur)
+    if t_spki != 0x30:
+        raise ValueError("SubjectPublicKeyInfo 不是 SEQUENCE")
+    spki_der = cer_der[spki_start:spki_end]
+    pub_b64 = base64.b64encode(spki_der).decode("ascii")
+    wrapped_pub = "\n".join(pub_b64[i:i + 64] for i in range(0, len(pub_b64), 64))
+    pub_pem = f"-----BEGIN PUBLIC KEY-----\n{wrapped_pub}\n-----END PUBLIC KEY-----"
+
+    t_alg, alg_b, alg_e = _read_asn1_tlv(cer_der, spki_b)
+    t_bit, bit_b, bit_e = _read_asn1_tlv(cer_der, alg_e)
+    if t_bit != 0x03 or bit_b >= bit_e:
+        raise ValueError("SubjectPublicKeyInfo 缺少公钥 BIT STRING")
+
+    bit_payload = cer_der[bit_b + 1:bit_e]  # 跳过首字节 unused bits (0x00)
+    pkcs1_hex = bit_payload.hex().upper()
+    modulus_hex = pkcs1_hex
+    pub_bits = len(bit_payload) * 8
+    pub_alg = "PublicKey"
+
+    # RSA OID: 1.2.840.113549.1.1.1 -> 06 09 2a 86 48 86 f7 0d 01 01 01
+    if t_alg == 0x30 and b"\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01" in cer_der[alg_b:alg_e]:
+        t_rs, rs_b, _ = _read_asn1_tlv(bit_payload, 0)
+        if t_rs == 0x30:
+            t_mod, mod_b, mod_e = _read_asn1_tlv(bit_payload, rs_b)
+            if t_mod == 0x02:
+                mod_int = int.from_bytes(bit_payload[mod_b:mod_e], "big")
+                pub_bits = mod_int.bit_length()
+                mod_bytes = mod_int.to_bytes((pub_bits + 7) // 8, "big")
+                modulus_hex = mod_bytes.hex().upper()
+                pub_alg = f"RSA-{pub_bits}"
+    elif t_alg == 0x30 and b"\x06\x07\x2a\x86\x48\xce\x3d\x02\x01" in cer_der[alg_b:alg_e]:
+        pub_alg = "EC"
+
+    return {
+        "commonName": common_name,
+        "teamId": team_id,
+        "orgName": org_name,
+        "serialNumber": serial_hex,
+        "notBefore": not_before,
+        "expiresAt": expires_at,
+        "sha1Plain": sha1_plain,
+        "sha1Colon": sha1_colon,
+        "sha1Fingerprint": sha1_colon,
+        "md5Plain": md5_plain,
+        "md5Colon": md5_colon,
+        "md5Fingerprint": md5_colon,
+        "sha256Plain": sha256_plain,
+        "sha256Colon": sha256_colon,
+        "publicKeyAlgorithm": pub_alg,
+        "publicKeyBits": pub_bits,
+        "publicKeyBase64": pub_b64,
+        "publicKeyPem": pub_pem,
+        "publicKeyModulusHex": modulus_hex,
+        "publicKeyPkcs1Hex": pkcs1_hex,
+    }
+
+
+def extract_cer_der_from_p12(p12_bytes, password=""):
+    """从 .p12 / .pfx 二进制包中提取主签名证书的 DER 字节流（依赖 cryptography）。"""
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.serialization import pkcs12
+
+    pw_candidates = []
+    if password:
+        pw_candidates.append(password.encode("utf-8") if isinstance(password, str) else password)
+    pw_candidates.extend([None, b""])
+
+    last_err = None
+    for pw in pw_candidates:
+        try:
+            _key, cert, _cas = pkcs12.load_key_and_certificates(p12_bytes, pw)
+            if cert is None:
+                raise ValueError(".p12 文件中未包含 X.509 证书")
+            return cert.public_bytes(serialization.Encoding.DER)
+        except Exception as e:
+            last_err = e
+    raise ValueError(f"无法解开 .p12 证书（请检查 --p12-password 或 secrets.txt 中的 IOS_CERT_PASSWORD）：{last_err}")
+
+
 # ---------------------------------------------------------------- JWT
 
 def make_jwt(p8_path, key_id, issuer_id):

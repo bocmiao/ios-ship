@@ -1492,12 +1492,484 @@ def test_json_agent_outputs_and_workflow_template():
         check("tools/testflight.py upload" in wf_txt, "ios.yml 优先使用纯 Python buildUploads 上传")
 
 
+def _build_synthetic_x509_der(n_int, e_int=65537,
+                              cn="Apple Distribution: Demo Studio (TEAM889900)",
+                              ou="TEAM889900",
+                              org="Demo Studio",
+                              serial=0x4A7B9C1122334455,
+                              not_before_utc="260501000000Z",
+                              not_after_utc="270501000000Z"):
+    """用纯标准库 ASN.1 DER 构造一张含真实 RSA-2048 公钥的 X.509 v3 证书（零 cryptography 依赖）。"""
+    import ship as sh
+
+    aa = sh.aa
+    # sha256WithRSAEncryption: 1.2.840.113549.1.1.11
+    alg_sha256_rsa = aa._der_seq([
+        bytes.fromhex("06092a864886f70d01010b"),
+        b"\x05\x00",
+    ])
+    # rsaEncryption: 1.2.840.113549.1.1.1
+    alg_rsa = aa._der_seq([
+        bytes.fromhex("06092a864886f70d010101"),
+        b"\x05\x00",
+    ])
+
+    def _rdn(oid_hex, utf8_val):
+        atv = aa._der_seq([
+            bytes.fromhex(oid_hex),
+            aa._der_tlv(0x0C, utf8_val.encode("utf-8")),  # UTF8String
+        ])
+        return aa._der_tlv(0x31, atv)  # SET
+
+    issuer_name = aa._der_seq([
+        _rdn("0603550403", "Apple Worldwide Developer Relations Certification Authority"),
+    ])
+    subject_name = aa._der_seq([
+        _rdn("0603550403", cn),
+        _rdn("060355040b", ou),
+        _rdn("060355040a", org),
+    ])
+    validity = aa._der_seq([
+        aa._der_tlv(0x17, not_before_utc.encode("ascii")),
+        aa._der_tlv(0x17, not_after_utc.encode("ascii")),
+    ])
+    rsa_pub_pkcs1 = aa._der_seq([
+        aa._der_int(n_int),
+        aa._der_int(e_int),
+    ])
+    spki = aa._der_seq([
+        alg_rsa,
+        aa._der_tlv(0x03, b"\x00" + rsa_pub_pkcs1),  # BIT STRING
+    ])
+    tbs = aa._der_seq([
+        aa._der_tlv(0xA0, aa._der_int(2)),  # v3
+        aa._der_int(serial),
+        alg_sha256_rsa,
+        issuer_name,
+        validity,
+        subject_name,
+        spki,
+    ])
+    fake_sig = b"\x00" + (b"\xAB" * 256)
+    return aa._der_seq([
+        tbs,
+        alg_sha256_rsa,
+        aa._der_tlv(0x03, fake_sig),
+    ])
+
+
+def test_dogfood_realworld_edge_cases():
+    section("真实多仓实测边界：${VAR} 环境变量展开、条件 Entitlements、Capacitor/SPM 与遗留配置")
+
+    import ship as sh
+    import shipconfig as sc
+
+    # 1. Paperfolio 风格：${BUNDLE_ID_PREFIX} + scripts/generate-project.sh +
+    #    "CODE_SIGN_ENTITLEMENTS[sdk=iphoneos*]" + iCloud.$(PRODUCT_BUNDLE_IDENTIFIER) + 本地 SPM
+    paperfolio_yml = """
+name: Paperfolio
+options:
+  bundleIdPrefix: ${BUNDLE_ID_PREFIX}
+packages:
+  FlatlyCore:
+    path: FlatlyCore
+targets:
+  FlatlyApp:
+    type: application
+    platform: iOS
+    sources:
+      - path: FlatlyApp
+    settings:
+      base:
+        PRODUCT_NAME: Paperfolio
+        "CODE_SIGN_ENTITLEMENTS[sdk=iphoneos*]": Config/Paperfolio.entitlements
+        PRODUCT_BUNDLE_IDENTIFIER: ${BUNDLE_ID_PREFIX}
+        MARKETING_VERSION: "1.0.0"
+        CURRENT_PROJECT_VERSION: "1"
+    info:
+      properties:
+        CFBundleDisplayName: 纸序扫描
+schemes:
+  FlatlyApp:
+    build:
+      targets:
+        FlatlyApp: all
+"""
+    paperfolio_ent = plistlib.dumps({
+        "com.apple.developer.icloud-services": ["CloudDocuments"],
+        "com.apple.developer.icloud-container-identifiers": ["iCloud.$(PRODUCT_BUNDLE_IDENTIFIER)"],
+        "com.apple.developer.ubiquity-container-identifiers": ["iCloud.$(PRODUCT_BUNDLE_IDENTIFIER)"],
+    })
+
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        (td / "project.yml").write_text(paperfolio_yml, encoding="utf-8")
+        (td / "Config").mkdir()
+        (td / "Config" / "Paperfolio.entitlements").write_bytes(paperfolio_ent)
+        (td / "FlatlyCore").mkdir()
+        (td / "FlatlyCore" / "Package.swift").write_text("// swift-tools-version: 5.9\n", encoding="utf-8")
+
+        # 1a) 未设环境变量且无脚本默认值时：${BUNDLE_ID_PREFIX} 应被识别为未展开变量并拦截
+        old_env = os.environ.pop("BUNDLE_ID_PREFIX", None)
+        try:
+            cfg_unres = sc.load(td)
+            check(sc.has_unresolved_var(cfg_unres.get("bundleId")), "无环境变量与脚本默认值时保留未展开标记")
+            eq(sc.validate(cfg_unres), ["bundleId"], "validate() 拦截未展开的 ${BUNDLE_ID_PREFIX}")
+            eq(sc.find_unresolved_fields(cfg_unres), {"bundleId": "${BUNDLE_ID_PREFIX}"},
+               "find_unresolved_fields 精准报告未展开字段")
+
+            # write_example 不把未展开的 ${BUNDLE_ID_PREFIX} 当成合法 bundleId 写死覆盖样板
+            sample_p, sample_filled = sc.write_example(td / "sample.config.json", td)
+            sample_json = json.loads(sample_p.read_text(encoding="utf-8"))
+            eq(sample_json["bundleId"], "com.example.myapp", "init 样板不写入未展开的 ${BUNDLE_ID_PREFIX}")
+            check("bundleId" not in sample_filled, "未展开变量不计入已自动填充项")
+            sample_p.unlink()
+
+            # 1b) 加上 scripts/generate-project.sh 默认值后自动展开 bundleId 与 iCloud 容器
+            (td / "scripts").mkdir()
+            (td / "scripts" / "generate-project.sh").write_text(
+                '#!/usr/bin/env bash\nexport BUNDLE_ID_PREFIX="${BUNDLE_ID_PREFIX:-app.paperfolio.scanner}"\n',
+                encoding="utf-8",
+            )
+            cfg_def = sc.load(td)
+            eq(cfg_def.get("bundleId"), "app.paperfolio.scanner",
+               "从 scripts/generate-project.sh 自动提取 ${BUNDLE_ID_PREFIX:-default} 默认值")
+            eq(cfg_def.get("icloudContainers"), ["iCloud.app.paperfolio.scanner"],
+               "解析带引号的 CODE_SIGN_ENTITLEMENTS[sdk=iphoneos*] 并展开 iCloud.$(PRODUCT_BUNDLE_IDENTIFIER)")
+            eq(cfg_def.get("localPackages"), [{"name": "FlatlyCore", "path": "FlatlyCore"}],
+               "识别 project.yml 的本地 Swift Package")
+            eq(sc.validate(cfg_def), [], "展开默认值后通过必填校验")
+
+            # 1c) 进程环境变量优先级高于脚本默认值
+            os.environ["BUNDLE_ID_PREFIX"] = "com.bocmiao.paperfolio"
+            cfg_env = sc.load(td)
+            eq(cfg_env.get("bundleId"), "com.bocmiao.paperfolio", "环境变量覆盖脚本默认值")
+            eq(cfg_env.get("icloudContainers"), ["iCloud.com.bocmiao.paperfolio"],
+               "iCloud 容器跟随环境变量同步展开")
+        finally:
+            if old_env is not None:
+                os.environ["BUNDLE_ID_PREFIX"] = old_env
+            else:
+                os.environ.pop("BUNDLE_ID_PREFIX", None)
+
+    # 2. QingChi 风格：嵌套 Resources/Assets.xcassets 图标优先级 + 遗留 widgetProfileName 兼容 + Swift App Group 提醒
+    qingchi_yml = """
+name: QingChi
+targets:
+  QingChiApp:
+    type: application
+    platform: iOS
+    sources:
+      - path: QingChiApp
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.bocmiao.qingchi
+        PROVISIONING_PROFILE_SPECIFIER: $(QINGCHI_APP_PROFILE)
+        MARKETING_VERSION: "2.5.0"
+        CURRENT_PROJECT_VERSION: "8"
+  AAWidget:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: AAWidget
+    info:
+      properties:
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.bocmiao.qingchi.widgets
+        PROVISIONING_PROFILE_SPECIFIER: $(QINGCHI_WIDGET_PROFILE)
+schemes:
+  QingChiApp:
+    build:
+      targets:
+        QingChiApp: all
+        AAWidget: [running, archive]
+"""
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        (td / "project.yml").write_text(qingchi_yml, encoding="utf-8")
+        # 故意放一个字母序排在 QingChiApp 前面的扩展图标目录（放错尺寸 512），主包放在 Resources 子目录（合法 1024）
+        ext_icon = td / "AAWidget" / "Assets.xcassets" / "AppIcon.appiconset"
+        ext_icon.mkdir(parents=True)
+        (ext_icon / "bad.png").write_bytes(_make_png_bytes(512, 512, color_type=2))
+
+        main_icon = td / "QingChiApp" / "Resources" / "Assets.xcassets" / "AppIcon.appiconset"
+        main_icon.mkdir(parents=True)
+        (main_icon / "AppIcon.png").write_bytes(_make_png_bytes(1024, 1024, color_type=2))
+
+        # 写入遗留单扩展字段 ship.config.json 与一段使用 UserDefaults(suiteName: "group.xxx") 的 Swift 源码
+        (td / "ship.config.json").write_text(json.dumps({
+            "appName": "晴尺",
+            "bundleId": "com.bocmiao.qingchi",
+            "scheme": "QingChiApp",
+            "xcodeDir": "QingChiApp",
+            "profileName": "QingChi AppStore",
+            "widgetBundleId": "com.bocmiao.qingchi.widgets",
+            "widgetProfileName": "QingChiWidgets AppStore",
+        }, ensure_ascii=False), encoding="utf-8")
+        (td / "QingChiApp" / "Bridge.swift").write_text(
+            'import Foundation\nlet s = UserDefaults(suiteName: "group.com.bocmiao.qingchi")\n',
+            encoding="utf-8",
+        )
+
+        qc_cfg = sc.load(td)
+        eq(qc_cfg["extensions"][0]["profileName"], "QingChiWidgets AppStore",
+           "兼容旧版 ship.config.json 的 widgetProfileName 覆盖推断扩展描述文件名")
+        picked_icon = sh._locate_appiconset(td, qc_cfg)
+        eq(picked_icon, main_icon, "优先定位主包 xcodeDir 下的 Resources/Assets.xcassets，不被字母序靠前的扩展目录劫持")
+
+        shutil.copytree(HERE, td / "tools")
+        r_qc = subprocess.run(
+            [sys.executable, str(td / "tools" / "ship.py"), "doctor", "--json"],
+            capture_output=True, text=True, errors="replace", cwd=str(td),
+        )
+        doc_qc = json.loads(r_qc.stdout)
+        check(any(c["status"] == "ok" and c["message"] == "App 图标" for c in doc_qc["checks"]),
+              "doctor 正确检验主包嵌套 Resources 下的 1024 图标为 OK")
+        check(any("group.com.bocmiao.qingchi" in w["message"] for w in doc_qc["warnings"]),
+              "doctor 发现 Swift 代码使用 App Group 但未绑定 .entitlements 时给出明确提醒")
+
+    # 3. ShadeLab 风格：Capacitor monorepo + CapApp-SPM + ShareExtension + 写死 PROVISIONING_PROFILE_SPECIFIER
+    shadelab_pbx = """// !$*UTF8*$!
+{
+	objects = {
+/* Begin PBXFileReference section */
+		F_CAP = {isa = PBXFileReference; path = capacitor.config.json; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+/* Begin PBXNativeTarget section */
+		T_APP = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = CL_APP;
+			name = App;
+			productType = "com.apple.product-type.application";
+		};
+		T_SHARE = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = CL_SHARE;
+			name = ShareExtension;
+			productType = "com.apple.product-type.app-extension";
+		};
+/* End PBXNativeTarget section */
+/* Begin PBXProject section */
+		P_ROOT = {
+			isa = PBXProject;
+			buildConfigurationList = CL_PROJ;
+			packageReferences = ( PKG_CAP );
+		};
+/* End PBXProject section */
+/* Begin XCBuildConfiguration section */
+		C_PROJ = {
+			isa = XCBuildConfiguration;
+			buildSettings = { MARKETING_VERSION = 1.0; CURRENT_PROJECT_VERSION = 1; };
+			name = Release;
+		};
+		C_APP = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				PRODUCT_BUNDLE_IDENTIFIER = club.miao.lipstick;
+				PROVISIONING_PROFILE_SPECIFIER = "ShadeLab CI club.miao.lipstick";
+			};
+			name = Release;
+		};
+		C_SHARE = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				PRODUCT_BUNDLE_IDENTIFIER = club.miao.lipstick.share;
+				PROVISIONING_PROFILE_SPECIFIER = "ShadeLab CI club.miao.lipstick.share";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+/* Begin XCConfigurationList section */
+		CL_PROJ = { isa = XCConfigurationList; buildConfigurations = ( C_PROJ ); };
+		CL_APP = { isa = XCConfigurationList; buildConfigurations = ( C_APP ); };
+		CL_SHARE = { isa = XCConfigurationList; buildConfigurations = ( C_SHARE ); };
+/* End XCConfigurationList section */
+/* Begin XCLocalSwiftPackageReference section */
+		PKG_CAP = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = "CapApp-SPM";
+		};
+/* End XCLocalSwiftPackageReference section */
+	};
+}
+"""
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        app_ios = root / "app" / "ios" / "App"
+        (app_ios / "App.xcodeproj").mkdir(parents=True)
+        (app_ios / "App.xcodeproj" / "project.pbxproj").write_text(shadelab_pbx, encoding="utf-8")
+        (app_ios / "App").mkdir()
+        (app_ios / "App" / "capacitor.config.json").write_text('{"appId":"club.miao.lipstick"}', encoding="utf-8")
+        (app_ios / "CapApp-SPM").mkdir()
+        (app_ios / "CapApp-SPM" / "Package.swift").write_text("// swift-tools-version: 5.9\n", encoding="utf-8")
+
+        sl_cfg = sc.load(root)
+        eq(sl_cfg.get("profileName"), "ShadeLab CI club.miao.lipstick",
+           "主包沿用 pbxproj 中显式配置的 PROVISIONING_PROFILE_SPECIFIER")
+        eq(sl_cfg["extensions"][0]["profileName"], "ShadeLab CI club.miao.lipstick.share",
+           "ShareExtension 沿用 pbxproj 中显式配置的 PROVISIONING_PROFILE_SPECIFIER")
+        eq(sl_cfg.get("localPackages"), [{"name": "CapApp-SPM", "path": "app/ios/App/CapApp-SPM"}],
+           "解析 XCLocalSwiftPackageReference 识别 CapApp-SPM")
+        eq(sl_cfg.get("isCapacitor"), True, "准确识别 Capacitor 工程")
+
+        shutil.copytree(HERE, root / "tools")
+        r_sl1 = subprocess.run(
+            [sys.executable, str(root / "tools" / "ship.py"), "doctor", "--json"],
+            capture_output=True, text=True, errors="replace", cwd=str(root),
+        )
+        doc_sl1 = json.loads(r_sl1.stdout)
+        check(any("CapApp-SPM" in c["message"] and c["status"] == "ok" for c in doc_sl1["checks"]),
+              "doctor 核验 CapApp-SPM/Package.swift 存在")
+        check(any("Capacitor Web 静态资源尚未同步" in w["message"] for w in doc_sl1["warnings"]),
+              "Capacitor 缺 App/public/index.html 时 doctor 提醒先跑 npx cap sync ios")
+
+        (app_ios / "App" / "public").mkdir()
+        (app_ios / "App" / "public" / "index.html").write_text("<!doctype html><title>ok</title>", encoding="utf-8")
+        r_sl2 = subprocess.run(
+            [sys.executable, str(root / "tools" / "ship.py"), "doctor", "--json"],
+            capture_output=True, text=True, errors="replace", cwd=str(root),
+        )
+        doc_sl2 = json.loads(r_sl2.stdout)
+        check(any(c["message"] == "Capacitor Web 资源" and c["status"] == "ok" for c in doc_sl2["checks"]),
+              "同步 App/public/index.html 后 doctor 转为绿灯 OK")
+
+
+def test_icp_info_and_beian_export():
+    section("国内阿里云/腾讯云 APP 备案助手（ship.py icp-info 公钥与 SHA-1/MD5 提取）")
+
+    import ship as sh
+
+    aa = sh.aa
+    scalar = hashlib.sha256(b"icp-beian-cert-test").digest()
+    derived = aa.derive_rsa_key_from_scalar(scalar)
+    cer_der = _build_synthetic_x509_der(
+        derived["n"],
+        derived["e"],
+        cn="Apple Distribution: Bocmiao Indie (TEAM778899)",
+        ou="TEAM778899",
+        org="Bocmiao Indie",
+        serial=0x5F00AABB11223344,
+        not_before_utc="260615000000Z",
+        not_after_utc="270615000000Z",
+    )
+    cer_b64 = base64.b64encode(cer_der).decode("ascii")
+    cer_pem = (
+        "-----BEGIN CERTIFICATE-----\n"
+        + "\n".join(cer_b64[i:i + 64] for i in range(0, len(cer_b64), 64))
+        + "\n-----END CERTIFICATE-----\n"
+    )
+
+    want_sha1 = hashlib.sha1(cer_der).hexdigest().upper()
+    want_sha1_colon = ":".join(want_sha1[i:i + 2] for i in range(0, len(want_sha1), 2))
+    want_md5 = hashlib.md5(cer_der).hexdigest().upper()
+    want_mod_hex = format(derived["n"], "0512X")
+
+    info_der = aa.extract_cert_icp_info(cer_der)
+    info_pem = aa.extract_cert_icp_info(cer_pem)
+    eq(info_der, info_pem, "DER 与 PEM 格式证书提取出的备案信息完全一致")
+    eq(info_der["commonName"], "Apple Distribution: Bocmiao Indie (TEAM778899)", "提取证书 CN")
+    eq(info_der["teamId"], "TEAM778899", "从证书 OU 提取 Apple Team ID")
+    eq(info_der["serialNumber"], "5F00AABB11223344", "提取大写十六进制证书序列号")
+    eq((info_der["notBefore"], info_der["expiresAt"]), ("2026-06-15", "2027-06-15"), "提取起止有效期")
+    eq((info_der["publicKeyAlgorithm"], info_der["publicKeyBits"]), ("RSA-2048", 2048), "识别 RSA-2048 公钥规格")
+    eq(info_der["sha1Plain"], want_sha1, "40 位纯大写无冒号 SHA-1 指纹")
+    eq(info_der["sha1Colon"], want_sha1_colon, "冒号分隔 SHA-1 指纹")
+    eq(info_der["md5Plain"], want_md5, "32 位纯大写无冒号 MD5 指纹")
+    check(info_der["publicKeyBase64"].startswith("MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A"),
+          "单行 SPKI 公钥 Base64 以标准 RSA-2048 ASN.1 头 MIIBIjAN... 开头")
+    check("\n" not in info_der["publicKeyBase64"] and " " not in info_der["publicKeyBase64"],
+          "单行 Base64 公钥不含任何换行或空格")
+    check(info_der["publicKeyPem"].startswith("-----BEGIN PUBLIC KEY-----\n")
+          and info_der["publicKeyPem"].endswith("\n-----END PUBLIC KEY-----"),
+          "完整 PEM 公钥带标准 BEGIN/END PUBLIC KEY 头尾")
+    eq(info_der["publicKeyModulusHex"], want_mod_hex, "512 位纯十六进制模数与 RSA 私钥模数 n 完全一致")
+    check(info_der["publicKeyPkcs1Hex"].startswith("3082010A"),
+          "PKCS#1 公钥十六进制以 3082010A 魔数开头")
+
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        cert_dir = td / "cert"
+        cert_dir.mkdir()
+        (cert_dir / "distribution.cer").write_bytes(cer_der)
+        (cert_dir / "distribution.p12").write_bytes(b"FAKE_P12_FOR_EXPORT")
+
+        # 构造内嵌 DeveloperCertificates = [cer_der] 的真实结构 .mobileprovision
+        prof_pl = {
+            "Name": "QingChi AppStore",
+            "UUID": "99999999-8888-7777-6666-555555555555",
+            "TeamIdentifier": ["TEAM778899"],
+            "ExpirationDate": dt.datetime(2027, 6, 15),
+            "DeveloperCertificates": [cer_der],
+            "Entitlements": {
+                "application-identifier": "TEAM778899.com.bocmiao.qingchi",
+                "com.apple.developer.team-identifier": "TEAM778899",
+            },
+        }
+        prof_raw = b"\x30\x82\x05\x00" + plistlib.dumps(prof_pl, fmt=plistlib.FMT_XML) + b"\x00"
+        prof_path = cert_dir / "distribution.mobileprovision"
+        prof_path.write_bytes(prof_raw)
+
+        # 1) 默认从 --cert-dir 读取并输出 --json + 保存 --out 备案单
+        beian_txt = td / "my-beian.txt"
+        r1 = subprocess.run(
+            [sys.executable, str(HERE / "ship.py"), "icp-info",
+             "--cert-dir", str(cert_dir), "--out", str(beian_txt), "--json"],
+            capture_output=True, text=True, errors="replace",
+        )
+        eq(r1.returncode, 0, "ship.py icp-info --json 退出码 0")
+        j1 = json.loads(r1.stdout)
+        eq((j1["ok"], j1["bundleId"], j1["teamId"], j1["sha1Plain"]),
+           (True, "com.bocmiao.qingchi", "TEAM778899", want_sha1),
+           "icp-info 自动关联描述文件里的主包 Bundle ID 与证书 SHA-1")
+        check(beian_txt.is_file() and want_sha1 in beian_txt.read_text(encoding="utf-8"),
+              "icp-info --out 生成包含无冒号 SHA-1 与公钥的备案速查文本")
+
+        # 2) 直接从签好名的 .ipa（仅含 Info.plist + embedded.mobileprovision，无需本地 cert 目录）提取备案信息
+        ipa_p = td / "SignedApp.ipa"
+        with zipfile.ZipFile(ipa_p, "w") as zf:
+            zf.writestr("Payload/QingChi.app/Info.plist", plistlib.dumps({
+                "CFBundleIdentifier": "com.bocmiao.qingchi",
+                "CFBundleShortVersionString": "2.5.0",
+                "CFBundleVersion": "8",
+            }))
+            zf.writestr("Payload/QingChi.app/embedded.mobileprovision", prof_raw)
+
+        r_ipa = subprocess.run(
+            [sys.executable, str(HERE / "ship.py"), "icp-info", str(ipa_p), "--json"],
+            capture_output=True, text=True, errors="replace",
+        )
+        eq(r_ipa.returncode, 0, "ship.py icp-info 直接解析 .ipa 退出码 0")
+        j_ipa = json.loads(r_ipa.stdout)
+        eq((j_ipa["bundleId"], j_ipa["publicKeyBase64"]),
+           ("com.bocmiao.qingchi", info_der["publicKeyBase64"]),
+           "从现成 .ipa 的 embedded.mobileprovision 直接提取出公钥与 Bundle ID")
+
+        # 3) cert-export 自动附带 icp-beian.txt 与完整公钥/无冒号指纹元数据
+        exp_dir = td / "bundle-out"
+        r_exp = subprocess.run(
+            [sys.executable, str(HERE / "ship.py"), "cert-export",
+             "--cert-dir", str(cert_dir), "--out", str(exp_dir), "--json"],
+            capture_output=True, text=True, errors="replace",
+        )
+        eq(r_exp.returncode, 0, "cert-export 附带备案单退出码 0")
+        j_exp = json.loads(r_exp.stdout)
+        eq(j_exp["certificate"]["sha1Plain"], want_sha1, "cert-export summary 包含 sha1Plain")
+        eq(j_exp["certificate"]["publicKeyBase64"], info_der["publicKeyBase64"],
+           "cert-export summary 包含 publicKeyBase64")
+        check((exp_dir / "icp-beian.txt").is_file(), "cert-export 自动导出 icp-beian.txt")
+
+
 def test_packaging_and_skill():
-    section("pyproject.toml v0.3.0 打包入口、文档密码学校正与 SKILL.md")
+    section("pyproject.toml v0.4.0 打包入口、使用说明书与 SKILL.md")
 
     root = HERE.parent
     pyproject = root / "pyproject.toml"
     skill_md = root / "SKILL.md"
+    usage_md = root / "docs" / "USAGE_GUIDE.md"
+    readme_md = root / "README.md"
     cli_py = root / "ios_ship" / "cli.py"
 
     if not pyproject.exists():
@@ -1506,7 +1978,7 @@ def test_packaging_and_skill():
 
     py_txt = pyproject.read_text(encoding="utf-8")
     check('name = "ios-ship"' in py_txt, "pyproject.toml 声明包名 ios-ship")
-    check('version = "0.3.0"' in py_txt, "pyproject.toml 版本号已升至 0.3.0")
+    check('version = "0.4.0"' in py_txt, "pyproject.toml 版本号已升至 0.4.0")
     check('ios-ship = "ios_ship.cli:main"' in py_txt, "pyproject.toml 声明 ios-ship CLI 入口")
     check(cli_py.is_file(), "ios_ship/cli.py 存在")
 
@@ -1515,14 +1987,23 @@ def test_packaging_and_skill():
         capture_output=True, text=True, errors="replace", cwd=str(root),
     )
     eq(r.returncode, 0, "python -m ios_ship.cli --help 退出码 0")
-    for sub in ("doctor", "setup", "cert-export", "upload"):
+    for sub in ("doctor", "setup", "cert-export", "icp-info", "upload"):
         check(sub in r.stdout, f"ios_ship.cli 帮助包含 {sub}")
 
     check(skill_md.is_file(), "根目录提供 AI Agent SKILL.md")
     sk_txt = skill_md.read_text(encoding="utf-8")
     for must in ("name: ios-ship", "--reuse-cert", "--derive-key", "--json",
-                 "cert-export", "upload", "xcodeproj"):
-        check(must in sk_txt, f"SKILL.md 覆盖 v0.3.0 关键指引 {must}")
+                 "cert-export", "icp-info", "upload", "xcodeproj"):
+        check(must in sk_txt, f"SKILL.md 覆盖 v0.4.0 关键指引 {must}")
+
+    check(usage_md.is_file(), "提供 docs/USAGE_GUIDE.md 保姆级使用说明书")
+    ug_txt = usage_md.read_text(encoding="utf-8")
+    for topic in ("ios-ship 保姆级使用说明书", "团队密钥", "--derive-key", "cert-export",
+                  "icp-info", "APP 备案", "高频红灯急救速查表"):
+        check(topic in ug_txt, f"使用说明书覆盖核心章节：{topic}")
+
+    check("docs/USAGE_GUIDE.md" in readme_md.read_text(encoding="utf-8"),
+          "README.md 顶部显著链接 docs/USAGE_GUIDE.md")
 
     # 确保旧文档里把证书私钥误写成 EC 私钥的表述已全部修正为 RSA-2048
     for doc_rel in ("README.md", "docs/architecture.md", "docs/why.md"):
@@ -1563,6 +2044,8 @@ def main():
         test_derive_key_determinism,
         test_ipa_upload_builduploads_flow,
         test_json_agent_outputs_and_workflow_template,
+        test_dogfood_realworld_edge_cases,
+        test_icp_info_and_beian_export,
         test_packaging_and_skill,
     ]
 

@@ -22,14 +22,13 @@ chcp 65001 >nul 2>nul
 REM  0) Explicit override: set PY=C:\path\to\python.exe before running.
 if defined PY_OVERRIDE goto :havepython
 
-REM  1) python on PATH.
-REM     `where python` alone is not enough: Windows ships a 0-byte App
-REM     Execution Alias at AppData\Local\Microsoft\WindowsApps\python.exe
-REM     that opens the Store instead of running. So actually execute it.
-python -c "import sys" >nul 2>nul
-if !errorlevel! equ 0 (
-  set "PY=python"
-  goto :havepython
+REM  1) python on PATH (loop through all matches so WindowsApps stub doesn't shadow a real python).
+for /f "delims=" %%P in ('where.exe python 2^>nul') do (
+  "%%~P" -c "import sys" >nul 2>nul
+  if !errorlevel! equ 0 (
+    set "PY=%%~P"
+    goto :havepython
+  )
 )
 
 REM  2) The py launcher installed by python.org.
@@ -40,8 +39,15 @@ if !errorlevel! equ 0 (
   goto :havepython
 )
 
-REM  3) Per-user install, which is the default for python.org on Windows.
-for %%D in ("%LOCALAPPDATA%\Programs\Python\Python3*") do (
+REM  3) Per-user / Python Install Manager / system installs on Windows.
+if exist "%LOCALAPPDATA%\Python\bin\python.exe" (
+  "%LOCALAPPDATA%\Python\bin\python.exe" -c "import sys" >nul 2>nul
+  if !errorlevel! equ 0 (
+    set "PY=%LOCALAPPDATA%\Python\bin\python.exe"
+    goto :havepython
+  )
+)
+for %%D in ("%LOCALAPPDATA%\Python\pythoncore-3*" "%LOCALAPPDATA%\Programs\Python\Python3*" "%ProgramFiles%\Python3*") do (
   if exist "%%~D\python.exe" set "PY=%%~D\python.exe"
 )
 

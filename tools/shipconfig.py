@@ -45,6 +45,7 @@
 """
 
 import json
+import os
 import plistlib
 import re
 import xml.etree.ElementTree as ET
@@ -69,6 +70,8 @@ DEFAULTS = {
     "xcworkspace": None,
     "marketingVersion": None,
     "buildNumber": None,
+    "localPackages": None,
+    "isCapacitor": None,
 }
 
 # 这些缺了就没法跑
@@ -105,12 +108,111 @@ def _strip_scalar(val):
     return val.strip()
 
 
-def _expand_prefix(val, prefix):
-    """展开 XcodeGen 常见的 ${bundleIdPrefix} / $(bundleIdPrefix) 占位。"""
-    if not val or not prefix:
+_UNRESOLVED_VAR_RE = re.compile(r"\$\{[^}]+\}|\$\([^)]+\)")
+
+
+def has_unresolved_var(val):
+    """判断字符串中是否仍含有未展开的 ${VAR} 或 $(VAR) 占位符。"""
+    return bool(isinstance(val, str) and _UNRESOLVED_VAR_RE.search(val))
+
+
+def _collect_project_env(ios_dir):
+    """收集用于展开 project.yml 中 ${VAR} 占位符的变量表。
+
+    优先级（由高到低）：
+      1. 当前进程环境变量 os.environ（显式传入永远最高优先）
+      2. 项目目录或上级目录的 .env 文件
+      3. scripts/*.sh（如 scripts/generate-project.sh）中的默认值声明，
+         例如 `export BUNDLE_ID_PREFIX="${BUNDLE_ID_PREFIX:-app.paperfolio.scanner}"`
+    """
+    env_map = {}
+    base = Path(ios_dir)
+
+    # 3. 从常见生成脚本提取 `${VAR:-default}` 或字面常量兜底（如 Paperfolio-iOS/scripts/generate-project.sh）
+    sh_candidates = []
+    for d in (base, base / "scripts", base.parent / "scripts"):
+        if d.is_dir():
+            sh_candidates.extend(sorted(d.glob("*.sh")))
+    for sh_file in sh_candidates:
+        try:
+            sh_txt = sh_file.read_text(encoding="utf-8", errors="replace")
+        except Exception:
+            continue
+        # 匹配: export FOO="${FOO:-default_val}" 或 FOO=${FOO:=default_val}
+        for m in re.finditer(
+            r'^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=["\']?\$\{\1:[-=]([^}"\']+)\}["\']?',
+            sh_txt,
+            re.M,
+        ):
+            env_map.setdefault(m.group(1), m.group(2).strip())
+        # 匹配纯字面量: export BUNDLE_ID_PREFIX="com.example.app"
+        for m in re.finditer(
+            r'^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=["\']([^$"\'\n]+)["\']\s*(?:#.*)?$',
+            sh_txt,
+            re.M,
+        ):
+            env_map.setdefault(m.group(1), m.group(2).strip())
+
+    # 2. .env 文件（若存在）
+    for dotenv in (base.parent / ".env", base / ".env"):
+        if not dotenv.is_file():
+            continue
+        try:
+            for raw in dotenv.read_text(encoding="utf-8", errors="replace").splitlines():
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                if line.startswith("export "):
+                    line = line[7:].strip()
+                k, v = line.split("=", 1)
+                k = k.strip()
+                v = _strip_scalar(v)
+                if k and v and "$" not in v:
+                    env_map[k] = v
+        except Exception:
+            pass
+
+    # 1. os.environ 最高优先
+    for k, v in os.environ.items():
+        if v:
+            env_map[k] = v
+
+    return env_map
+
+
+def _expand_yml_vars(val, env_map):
+    """展开 project.yml / entitlements 中的 `${VAR}`、`$(VAR)` 与 `${VAR:-default}`。"""
+    if not isinstance(val, str) or "$" not in val:
         return val
-    return (val.replace("${bundleIdPrefix}", prefix)
-               .replace("$(bundleIdPrefix)", prefix))
+    cur = val
+    pattern = re.compile(
+        r"\$\{([A-Za-z0-9_]+)(?::-([^}]*))?\}|\$\(([A-Za-z0-9_]+)(?::-([^)]*))?\)"
+    )
+    for _ in range(4):
+        def _repl(m):
+            key = m.group(1) or m.group(3)
+            default_val = m.group(2) if m.group(1) else m.group(4)
+            if env_map and key in env_map and env_map[key] != "" and env_map[key] != cur:
+                return str(env_map[key])
+            if default_val is not None:
+                return default_val
+            return m.group(0)
+
+        nxt = pattern.sub(_repl, cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    return cur
+
+
+def _expand_prefix(val, prefix, env_map=None):
+    """展开 XcodeGen 常见的 ${bundleIdPrefix} / $(bundleIdPrefix) 及环境变量占位。"""
+    if not val:
+        return val
+    merged = dict(env_map or {})
+    if prefix and not has_unresolved_var(prefix):
+        merged.setdefault("bundleIdPrefix", prefix)
+    return _expand_yml_vars(val, merged)
 
 
 def _split_target_blocks(txt):
@@ -149,8 +251,8 @@ def _split_target_blocks(txt):
     return blocks
 
 
-def _read_entitlements_plist(ent_file):
-    """从 .entitlements XML plist 提取 (app_groups, icloud_containers)。"""
+def _read_entitlements_plist(ent_file, env=None):
+    """从 .entitlements XML plist 提取 (app_groups, icloud_containers)，并展开构建变量。"""
     groups = []
     icloud = []
     if not ent_file or not Path(ent_file).is_file():
@@ -162,15 +264,27 @@ def _read_entitlements_plist(ent_file):
     if not isinstance(pl, dict):
         return groups, icloud
 
+    def _clean_item(raw):
+        s = _expand_yml_vars(raw.strip(), env) if env else raw.strip()
+        if s.startswith("$(AppIdentifierPrefix)"):
+            s = s[len("$(AppIdentifierPrefix)"):]
+        elif s.startswith("${AppIdentifierPrefix}"):
+            s = s[len("${AppIdentifierPrefix}"):]
+        return s.strip()
+
     for g in (pl.get("com.apple.security.application-groups") or []):
-        if isinstance(g, str) and g.strip() and g.strip() not in groups:
-            groups.append(g.strip())
+        if isinstance(g, str) and g.strip():
+            cg = _clean_item(g)
+            if cg and not has_unresolved_var(cg) and cg not in groups:
+                groups.append(cg)
 
     for key in ("com.apple.developer.icloud-container-identifiers",
                 "com.apple.developer.ubiquity-container-identifiers"):
         for c in (pl.get(key) or []):
-            if isinstance(c, str) and c.strip() and c.strip() not in icloud:
-                icloud.append(c.strip())
+            if isinstance(c, str) and c.strip():
+                cc = _clean_item(c)
+                if cc and not has_unresolved_var(cc) and cc not in icloud:
+                    icloud.append(cc)
     return groups, icloud
 
 
@@ -204,25 +318,47 @@ def _extract_yaml_string_list(block, key_regex):
     return items
 
 
-def _extract_target_entitlements(block, ios_dir):
-    """提取 project.yml target 的 (app_groups, icloud_containers)。"""
-    groups = _extract_yaml_string_list(block, r"com\.apple\.security\.application-groups")
-    icloud = _extract_yaml_string_list(
+def _extract_target_entitlements(block, ios_dir, env=None):
+    """提取 project.yml target 的 (app_groups, icloud_containers)。
+
+    兼容：
+      - entitlements.properties 内联声明
+      - entitlements.path 外部文件
+      - CODE_SIGN_ENTITLEMENTS 与带条件键 "CODE_SIGN_ENTITLEMENTS[sdk=iphoneos*]"
+      - 容器名内的 $(PRODUCT_BUNDLE_IDENTIFIER) / ${BUNDLE_ID_PREFIX} 变量展开
+    """
+    raw_groups = _extract_yaml_string_list(block, r"com\.apple\.security\.application-groups")
+    raw_icloud = _extract_yaml_string_list(
         block,
         r"com\.apple\.developer\.(?:icloud-container-identifiers|ubiquity-container-identifiers)",
     )
+    groups = []
+    for g in raw_groups:
+        eg = _expand_yml_vars(g, env) if env else g
+        if eg and not has_unresolved_var(eg) and eg not in groups:
+            groups.append(eg)
+    icloud = []
+    for c in raw_icloud:
+        ec = _expand_yml_vars(c, env) if env else c
+        if ec and not has_unresolved_var(ec) and ec not in icloud:
+            icloud.append(ec)
 
     ent_paths = []
     m_ent = re.search(r"^[ \t]*entitlements:\s*\n(?:[ \t]+.*\n)*?[ \t]+path:\s*([^\s#]+)",
                       block, re.M)
     if m_ent:
         ent_paths.append(_strip_scalar(m_ent.group(1)))
-    m_cs = re.search(r"CODE_SIGN_ENTITLEMENTS:\s*([^\s#]+)", block)
-    if m_cs:
-        ent_paths.append(_strip_scalar(m_cs.group(1)))
+    for m_cs in re.finditer(
+        r'["\']?CODE_SIGN_ENTITLEMENTS(?:\[[^\]]*\])?["\']?:\s*([^\n#]+)',
+        block,
+    ):
+        cand_p = _strip_scalar(m_cs.group(1))
+        if cand_p and cand_p not in ent_paths:
+            ent_paths.append(cand_p)
 
     for rel in ent_paths:
-        f_groups, f_icloud = _read_entitlements_plist(Path(ios_dir) / rel)
+        rel_exp = _expand_yml_vars(rel, env) if env else rel
+        f_groups, f_icloud = _read_entitlements_plist(Path(ios_dir) / rel_exp, env=env)
         for g in f_groups:
             if g not in groups:
                 groups.append(g)
@@ -252,11 +388,41 @@ def _is_extension_type(t_type):
             or t_type.endswith(".watchkit2-extension"))
 
 
+def _extract_project_yml_packages(txt):
+    """提取 project.yml 顶层 packages 段的本地 Swift Package 列表 [{name, path}]。"""
+    lines = txt.splitlines()
+    in_pkgs = False
+    cur_pkg = None
+    pkgs = []
+    for raw in lines:
+        stripped = raw.strip()
+        if not in_pkgs:
+            if re.match(r"^packages:\s*(?:#.*)?$", raw):
+                in_pkgs = True
+            continue
+        if stripped and not stripped.startswith("#") and not raw.startswith(" "):
+            break
+        m_pkg = re.match(r"^  ([A-Za-z0-9_.\-]+):\s*(?:#.*)?$", raw)
+        if m_pkg:
+            cur_pkg = m_pkg.group(1)
+            continue
+        if cur_pkg:
+            m_path = re.match(r"^\s{4,}path:\s*(.+)$", raw)
+            if m_path:
+                rel_p = _strip_scalar(m_path.group(1)).rstrip("/")
+                if rel_p:
+                    pkgs.append({"name": cur_pkg, "path": rel_p})
+    return pkgs
+
+
 def _infer_from_project_yml(ios_dir):
     """从 XcodeGen 的 project.yml 里把能推断的都推断出来。
 
-    同时识别多 target 工程里的 app-extension / watchapp2
-    及其 PRODUCT_BUNDLE_IDENTIFIER、App Groups 与 iCloud 容器。
+    同时支持：
+      - `${BUNDLE_ID_PREFIX}` / `${VAR:-default}` 等环境变量与脚本默认值展开
+      - 多 target 工程里的 app-extension / watchapp2
+      - `"CODE_SIGN_ENTITLEMENTS[sdk=iphoneos*]"` 条件权限文件与 `$(PRODUCT_BUNDLE_IDENTIFIER)` 展开
+      - 字面量 `PROVISIONING_PROFILE_SPECIFIER` 与本地 Swift Package (`packages:`) 识别
     """
     p = Path(ios_dir) / "project.yml"
     if not p.exists():
@@ -264,8 +430,16 @@ def _infer_from_project_yml(ios_dir):
     txt = p.read_text(encoding="utf-8", errors="replace")
     out = {}
 
-    m_prefix = re.search(r"^\s*bundleIdPrefix:\s*([\w.\-]+)", txt, re.M)
-    prefix = m_prefix.group(1) if m_prefix else ""
+    env_map = _collect_project_env(ios_dir)
+    m_prefix = re.search(r"^\s*bundleIdPrefix:\s*([^\n#]+)", txt, re.M)
+    raw_prefix = _strip_scalar(m_prefix.group(1)) if m_prefix else ""
+    prefix = _expand_yml_vars(raw_prefix, env_map) if raw_prefix else ""
+    if prefix and not has_unresolved_var(prefix):
+        env_map.setdefault("bundleIdPrefix", prefix)
+
+    local_pkgs = _extract_project_yml_packages(txt)
+    if local_pkgs:
+        out["localPackages"] = local_pkgs
 
     target_blocks = _split_target_blocks(txt)
     app_block = ""
@@ -280,16 +454,28 @@ def _infer_from_project_yml(ios_dir):
             app_block = block
             app_target_name = t_name
         elif _is_extension_type(t_type):
-            m_bid = re.search(r"PRODUCT_BUNDLE_IDENTIFIER:\s*([^\s#]+)", block)
-            ext_bid = _expand_prefix(_strip_scalar(m_bid.group(1)), prefix) if m_bid else ""
+            m_bid = re.search(r"PRODUCT_BUNDLE_IDENTIFIER:\s*([^\n#]+)", block)
+            ext_bid = _expand_prefix(_strip_scalar(m_bid.group(1)), prefix, env_map) if m_bid else ""
+            ext_env = dict(env_map)
+            ext_env["TARGET_NAME"] = t_name
+            if ext_bid and not has_unresolved_var(ext_bid):
+                ext_env["PRODUCT_BUNDLE_IDENTIFIER"] = ext_bid
+
             m_pt = re.search(r"NSExtensionPointIdentifier:\s*([^\s#]+)", block)
             ext_pt = _strip_scalar(m_pt.group(1)) if m_pt else ""
-            ext_groups, ext_icloud = _extract_target_entitlements(block, ios_dir)
+            ext_groups, ext_icloud = _extract_target_entitlements(block, ios_dir, env=ext_env)
+
+            ext_prof = f"{t_name} AppStore"
+            m_ep = re.search(r'["\']?PROVISIONING_PROFILE_SPECIFIER(?:\[[^\]]*\])?["\']?:\s*([^\n#]+)', block)
+            if m_ep:
+                cand_ep = _expand_yml_vars(_strip_scalar(m_ep.group(1)), ext_env)
+                if cand_ep and not has_unresolved_var(cand_ep):
+                    ext_prof = cand_ep
 
             ext_info = {
                 "name": t_name,
                 "bundleId": ext_bid,
-                "profileName": f"{t_name} AppStore",
+                "profileName": ext_prof,
                 "appGroups": ext_groups,
             }
             if ext_icloud:
@@ -321,11 +507,23 @@ def _infer_from_project_yml(ios_dir):
     elif "scheme" in out:
         out["xcodeDir"] = out["scheme"]
 
-    m = re.search(r"PRODUCT_BUNDLE_IDENTIFIER:\s*([^\s#]+)", primary_txt)
+    m = re.search(r"PRODUCT_BUNDLE_IDENTIFIER:\s*([^\n#]+)", primary_txt)
     if not m:
-        m = re.search(r"PRODUCT_BUNDLE_IDENTIFIER:\s*([^\s#]+)", txt)
+        m = re.search(r"PRODUCT_BUNDLE_IDENTIFIER:\s*([^\n#]+)", txt)
     if m:
-        out["bundleId"] = _expand_prefix(_strip_scalar(m.group(1)), prefix)
+        out["bundleId"] = _expand_prefix(_strip_scalar(m.group(1)), prefix, env_map)
+
+    app_env = dict(env_map)
+    if app_target_name:
+        app_env["TARGET_NAME"] = app_target_name
+    if out.get("bundleId") and not has_unresolved_var(out["bundleId"]):
+        app_env["PRODUCT_BUNDLE_IDENTIFIER"] = out["bundleId"]
+
+    m_prof = re.search(r'["\']?PROVISIONING_PROFILE_SPECIFIER(?:\[[^\]]*\])?["\']?:\s*([^\n#]+)', primary_txt)
+    if m_prof:
+        cand_prof = _expand_yml_vars(_strip_scalar(m_prof.group(1)), app_env)
+        if cand_prof and not has_unresolved_var(cand_prof):
+            out["profileName"] = cand_prof
 
     m = re.search(r"CFBundleDisplayName:\s*(.+)", primary_txt)
     if not m:
@@ -333,11 +531,13 @@ def _infer_from_project_yml(ios_dir):
     if m:
         out["appName"] = _strip_scalar(m.group(1))
 
-    m = re.search(r"DEVELOPMENT_TEAM:\s*([A-Z0-9]+)", primary_txt)
+    m = re.search(r"DEVELOPMENT_TEAM:\s*([^\n#]+)", primary_txt)
     if not m:
-        m = re.search(r"DEVELOPMENT_TEAM:\s*([A-Z0-9]+)", txt)
+        m = re.search(r"DEVELOPMENT_TEAM:\s*([^\n#]+)", txt)
     if m:
-        out["teamId"] = m.group(1)
+        cand_team = _expand_yml_vars(_strip_scalar(m.group(1)), app_env)
+        if cand_team and re.match(r"^[A-Z0-9]{10}$", cand_team):
+            out["teamId"] = cand_team
 
     m_mv = re.search(r'MARKETING_VERSION:\s*"?([\w.\-]+)"?', primary_txt) or re.search(
         r'MARKETING_VERSION:\s*"?([\w.\-]+)"?', txt
@@ -351,7 +551,7 @@ def _infer_from_project_yml(ios_dir):
     if m_bv:
         out["buildNumber"] = int(m_bv.group(1))
 
-    app_groups, app_icloud = _extract_target_entitlements(primary_txt, ios_dir)
+    app_groups, app_icloud = _extract_target_entitlements(primary_txt, ios_dir, env=app_env)
     if app_groups:
         out["appGroups"] = app_groups
     if app_icloud:
@@ -940,13 +1140,63 @@ def _infer_from_xcodeproj(search_dir):
     except ValueError:
         out["xcodeDir"] = xcode_dir.name
 
-    # 主应用 entitlements
-    ent_file = _locate_rel_file(s.get("CODE_SIGN_ENTITLEMENTS"), proj_root, search_path, by_name)
-    app_groups, app_icloud = _read_entitlements_plist(ent_file)
+    def _pick_setting(settings_dict, base_key):
+        if base_key in settings_dict and settings_dict[base_key]:
+            return settings_dict[base_key]
+        prefix_k = base_key + "["
+        for k_item, v_item in settings_dict.items():
+            if k_item.startswith(prefix_k) and v_item:
+                return v_item
+        return ""
+
+    # 主应用 PROVISIONING_PROFILE_SPECIFIER（如 shade-lab 中已显式写死的描述文件名）
+    main_prof_spec = _pick_setting(s, "PROVISIONING_PROFILE_SPECIFIER")
+    if main_prof_spec and "$" not in main_prof_spec:
+        out["profileName"] = main_prof_spec
+
+    # 主应用 entitlements（兼容 CODE_SIGN_ENTITLEMENTS 与 CODE_SIGN_ENTITLEMENTS[sdk=iphoneos*]）
+    ent_rel = _pick_setting(s, "CODE_SIGN_ENTITLEMENTS")
+    ent_file = _locate_rel_file(ent_rel, proj_root, search_path, by_name)
+    app_groups, app_icloud = _read_entitlements_plist(ent_file, env=s)
     if app_groups:
         out["appGroups"] = app_groups
     if app_icloud:
         out["icloudContainers"] = app_icloud
+
+    # 本地 Swift Package 依赖（XCLocalSwiftPackageReference，例如 Capacitor 8 的 CapApp-SPM）
+    local_packages = []
+    for _pkg_id, pkg_body in _iter_pbx_objects(_extract_pbx_section(pbx_txt, "XCLocalSwiftPackageReference")):
+        m_rp = re.search(r'\brelativePath\s*=\s*("(?:\\.|[^"\\])*"|[^;\n]+)\s*;', pkg_body)
+        if not m_rp:
+            continue
+        rp = _unquote_pbx(m_rp.group(1)).rstrip("/")
+        if not rp:
+            continue
+        abs_pkg = (proj_root / rp).resolve()
+        try:
+            rel_pkg = abs_pkg.relative_to(search_path).as_posix()
+        except ValueError:
+            rel_pkg = rp
+        local_packages.append({
+            "name": Path(rp).name,
+            "path": rel_pkg,
+        })
+    if local_packages:
+        out["localPackages"] = local_packages
+
+    # 检测是否为 Capacitor 工程（含 capacitor.config.json / CapApp-SPM）
+    is_cap = (
+        (proj_root / "App" / "capacitor.config.json").is_file()
+        or (proj_root / "capacitor.config.json").is_file()
+        or any(p["name"] == "CapApp-SPM" for p in local_packages)
+        or any(
+            (search_path / rel_c).is_file()
+            for rel_c in ("capacitor.config.ts", "capacitor.config.js", "capacitor.config.json",
+                          "app/capacitor.config.ts", "app/capacitor.config.js", "app/capacitor.config.json")
+        )
+    )
+    if is_cap:
+        out["isCapacitor"] = True
 
     # 扩展与 Watch targets
     extensions = []
@@ -958,12 +1208,15 @@ def _infer_from_xcodeproj(search_dir):
         ebid = es.get("PRODUCT_BUNDLE_IDENTIFIER") or e_info_pl.get("CFBundleIdentifier") or ""
         if "$" in ebid:
             ebid = ""
-        e_ent_file = _locate_rel_file(es.get("CODE_SIGN_ENTITLEMENTS"), proj_root, search_path, by_name)
-        e_groups, e_icloud = _read_entitlements_plist(e_ent_file)
+        e_ent_rel = _pick_setting(es, "CODE_SIGN_ENTITLEMENTS")
+        e_ent_file = _locate_rel_file(e_ent_rel, proj_root, search_path, by_name)
+        e_groups, e_icloud = _read_entitlements_plist(e_ent_file, env=es)
+        e_prof_spec = _pick_setting(es, "PROVISIONING_PROFILE_SPECIFIER")
+        e_prof_name = e_prof_spec if (e_prof_spec and "$" not in e_prof_spec) else f"{ename} AppStore"
         ext_item = {
             "name": ename,
             "bundleId": ebid,
-            "profileName": f"{ename} AppStore",
+            "profileName": e_prof_name,
             "appGroups": e_groups,
         }
         if e_icloud:
@@ -1098,9 +1351,11 @@ def load(ios_dir, overrides=None):
     cfg = dict(DEFAULTS)
 
     # 2. ship.config.json：先找 ios/，再找项目根
+    raw_json = {}
     for cand in (ios_dir / CONFIG_NAME, ios_dir.parent / CONFIG_NAME):
         if cand.exists():
-            cfg.update({k: v for k, v in _read_json(cand).items() if k in DEFAULTS})
+            raw_json = _read_json(cand)
+            cfg.update({k: v for k, v in raw_json.items() if k in DEFAULTS})
             cfg["_source"] = str(cand)
             break
 
@@ -1120,6 +1375,35 @@ def load(ios_dir, overrides=None):
                     cfg[k] = v
                     cfg.setdefault("_inferred", []).append(k)
             cfg.setdefault("_inferred_from", pbx_inferred.get("xcodeproj") or "project.pbxproj")
+
+    # 兼容早期单扩展配置键 widgetBundleId / widgetProfileName（如 qingchi-ios/ship.config.json）
+    legacy_w_bid = (raw_json.get("widgetBundleId") or "").strip() if isinstance(raw_json, dict) else ""
+    legacy_w_prof = (raw_json.get("widgetProfileName") or "").strip() if isinstance(raw_json, dict) else ""
+    if (legacy_w_bid or legacy_w_prof) and not (isinstance(raw_json, dict) and raw_json.get("extensions")):
+        exts = list(cfg.get("extensions") or [])
+        matched_ext = False
+        for ext in exts:
+            if not isinstance(ext, dict):
+                continue
+            if (legacy_w_bid and ext.get("bundleId") == legacy_w_bid) or (
+                not legacy_w_bid and ("widget" in (ext.get("name") or "").lower()
+                                      or "widget" in (ext.get("extensionPoint") or "").lower())
+            ):
+                if legacy_w_bid and not ext.get("bundleId"):
+                    ext["bundleId"] = legacy_w_bid
+                if legacy_w_prof:
+                    ext["profileName"] = legacy_w_prof
+                matched_ext = True
+                break
+        if not matched_ext and legacy_w_bid:
+            exts.append({
+                "name": "WidgetExtension",
+                "bundleId": legacy_w_bid,
+                "profileName": legacy_w_prof or "WidgetExtension AppStore",
+                "appGroups": [],
+            })
+        if exts:
+            cfg["extensions"] = exts
 
     # 1. 命令行覆盖
     for k, v in (overrides or {}).items():
@@ -1147,9 +1431,19 @@ def load(ios_dir, overrides=None):
     return cfg
 
 
+def find_unresolved_fields(cfg):
+    """返回仍含未展开 ${VAR} / $(VAR) 占位符的关键字段 dict {field: raw_value}。"""
+    bad_vars = {}
+    for k in ("bundleId", "scheme", "profileName"):
+        v = (cfg or {}).get(k)
+        if has_unresolved_var(v):
+            bad_vars[k] = v
+    return bad_vars
+
+
 def validate(cfg):
-    """返回缺失的必填项名字列表。"""
-    return [k for k in REQUIRED if not cfg.get(k)]
+    """返回缺失或仍含未展开变量占位符的必填项名字列表。"""
+    return [k for k in REQUIRED if not cfg.get(k) or has_unresolved_var(cfg.get(k))]
 
 
 def describe(cfg):
@@ -1191,14 +1485,14 @@ def write_example(path, ios_dir=None):
 
     filled = []
     for k, v in inferred.items():
-        if k in sample and v:
+        if k in sample and v and not has_unresolved_var(v):
             sample[k] = v
             filled.append(k)
 
     if sample["scheme"] and not sample["profileName"]:
         sample["profileName"] = f"{sample['scheme']} AppStore"
 
-    # 原生 .xcodeproj 工程记录工程相对路径
+    # 原生 .xcodeproj 工程记录工程相对路径与权限容器
     for opt_key in ("xcodeproj", "xcworkspace", "appGroups", "icloudContainers"):
         if inferred.get(opt_key):
             sample[opt_key] = inferred[opt_key]

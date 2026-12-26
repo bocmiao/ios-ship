@@ -4,12 +4,15 @@
 [![自测](https://github.com/bocmiao/ios-ship/actions/workflows/selftest.yml/badge.svg)](https://github.com/bocmiao/ios-ship/actions/workflows/selftest.yml)
 [![Python](https://img.shields.io/badge/python-3.9%2B-3776ab.svg)](https://www.python.org/)
 
-不用 Mac 完成 iOS 证书签发、体检、构建与 TestFlight 上传分发的开源工具集（`v0.3.0`）。
+不用 Mac 完成 iOS 证书签发、体检、构建与 TestFlight 上传分发的开源工具集（`v0.4.0`）。
+
+> **新手入门 / 场景实操必读**：👉 **[《ios-ship 保姆级使用说明书（Windows 无 Mac 发 iPhone App 全攻略）》(docs/USAGE_GUIDE.md)](docs/USAGE_GUIDE.md)**
+> *（零术语大白话手把手教程：从下载 `.p8` 钥匙、5 条命令新发 App、接入 AI 写好的现有 XcodeGen / `.xcodeproj` / Capacitor / Flutter / 小组件工程、换电脑零名额损耗秘诀、本机直传 `.ipa`、导出 HBuilderX `.p12` 证书包，到**国内阿里云/腾讯云 APP 备案一键提取公钥与 SHA-1 指纹**，全场景一网打尽。）*
 
 - **全栈免 Mac 办证与预检**：在 Windows / Linux 本机自动生成或从 `.p8` 确定性派生 RSA-2048 签名私钥（`--derive-key`）、申请证书、合成 macOS 钥匙串兼容的 3DES `.p12`、批量签发主包与 Widget/Share/Watch 多扩展描述文件，并在本地用标准库解开 `.mobileprovision` 核验 `App Groups` / `iCloud` 容器权限与 PNG 图标透明通道（提前消灭 `ITMS-90022`）。
-- **零 XcodeGen 锁定**：同时原生支持 XcodeGen `project.yml` 与现成 `*.xcodeproj` / `.xcworkspace`（原生 Xcode、Capacitor `app/ios/App/App.xcodeproj`、Flutter `ios/Runner.xcodeproj`、React Native），已有工程一行配置不用重写。
+- **零 XcodeGen 锁定**：同时原生支持 XcodeGen `project.yml`（含 `${BUNDLE_ID_PREFIX}` 等环境变量与脚本默认值展开、SDK 条件 entitlements）与现成 `*.xcodeproj` / `.xcworkspace`（原生 Xcode、Capacitor `app/ios/App/App.xcodeproj`、Flutter `ios/Runner.xcodeproj`、React Native），已有工程一行配置不用重写。
 - **跨平台纯 Python 直传 IPA**：内置 Apple 官方 ASC REST API v4.1+ `buildUploads` 分片直传（`ship.py upload <file.ipa> --attach`），在 Windows / Linux / macOS 本机无需 Xcode、Transporter 或 Ruby Fastlane 即可直接把 `.ipa` 传上 TestFlight 并挂入内部免审测试组。
-- **独立办证导出与 AI Agent 友好**：`ship.py cert-export` 一键导出干净的 `.p12` + `.mobileprovision` 供 HBuilderX/uni-app 云打包或 `rcodesign` 使用；`doctor` / `status` / `logs` 均支持 `--json` 结构化输出。
+- **国内 APP 备案一键提取 & 独立办证导出**：`ship.py icp-info` 离线读取 `.cer` / `.p12` / `.mobileprovision` / `.ipa`，一键打印阿里云/腾讯云 APP 备案所需的**公钥（Base64 / PEM / Hex 模数）与 SHA-1 / MD5 证书指纹（纯大写无冒号 & 冒号分隔）**，彻底告别为此专门装 AppUploader；`ship.py cert-export` 导出干净证书包供 HBuilderX/uni-app 使用；核心诊断命令全面支持 `--json`。
 
 本机仅依赖 Python 3.9+ 与 `cryptography`，不需要 Xcode、Keychain Access、Ruby 或虚拟环境。
 
@@ -145,7 +148,7 @@ secrets.txt                     GitHub Secrets 成品（单包 8 个键；多 Ta
 
 > **证书名额提醒**：一个团队最多同时持有 2～3 张 Apple Distribution 证书，而一张证书能签团队下无限个 App 与扩展。使用 `--derive-key` 或 `--reuse-cert` 可确保绝不浪费证书名额。
 
-#### 仅需导出 `.p12` + `.mobileprovision` 给外部打包工具？
+#### 仅需导出 `.p12` + `.mobileprovision` 给外部打包工具，或提取国内 APP 备案公钥/指纹？
 
 如果你用 **HBuilderX / uni-app 云打包、Flutter、Codemagic 或 `rcodesign`**，跑完 `setup` 后执行：
 
@@ -153,7 +156,15 @@ secrets.txt                     GitHub Secrets 成品（单包 8 个键；多 Ta
 python tools/ship.py cert-export --out ./cert-bundle
 ```
 
-即可把重命名整理好的 `<bundleId>.p12`、主包与扩展 `<bundleId>.mobileprovision`、`p12-password.txt` 以及 SHA-1 / MD5 证书指纹摘要（`cert-summary.json`，方便 App 备案核对）导出到干净目录。
+即可把重命名整理好的 `<bundleId>.p12`、主包与扩展 `<bundleId>.mobileprovision`、`p12-password.txt`、`icp-beian.txt` 以及证书指纹摘要（`cert-summary.json`）导出到干净目录。
+
+如果你在**阿里云 / 腾讯云办理国内 iOS「APP 备案」**，无需下载 AppUploader，直接执行：
+
+```bash
+python tools/ship.py icp-info
+```
+
+即可离线打印出可直接复制粘贴进备案后台的 **Bundle ID、SHA-1 指纹（纯大写无冒号 40 位与冒号分隔两种格式）、MD5 指纹、公钥（单行 Base64 / PEM / 十六进制模数）、证书序列号与有效期**（也支持直接传入任意 `.cer` / `.p12` / `.mobileprovision` / `.ipa` 文件）。
 
 ### 7. 创建 App 记录
 
@@ -212,7 +223,8 @@ iPhone 打开 TestFlight，用同一个 Apple ID 登录即可直接安装（内�
 | `ship.py rename` | 改模板项目的工程名与 Bundle ID | 改 `project.yml` 与两个 workflow |
 | `ship.py doctor [--json]` | 七组本地+云端全面体检（含 PNG 透明检测与 CMS 权限核验） | 只读 |
 | `ship.py setup [--derive-key]` | 生成/派生/复用证书链，签齐主包与全部扩展描述文件 | 调用 API 创建资源 |
-| `ship.py cert-export` | 导出 `.p12` + `.mobileprovision` + 指纹摘要供外部打包器使用 | 写导出目录 |
+| `ship.py cert-export` | 导出 `.p12` + `.mobileprovision` + 备案指纹速查单供外部打包器使用 | 写导出目录 |
+| `ship.py icp-info [--json]` | 离线提取国内阿里云/腾讯云 APP 备案所需的公钥与 SHA-1/MD5 指纹 | 只读（加 `--out` 写文本） |
 | `ship.py secrets` | 把 `secrets.txt` 同步写入 GitHub Actions Secrets | 改仓库设置 |
 | `ship.py upload <ipa> [--attach]` | 纯 Python 跨平台分片直传 `.ipa` 到 TestFlight | 占一个 build 号 |
 | `ship.py release` | build 号加一、推送、触发云端构建、等 VALID、挂测试组 | 占一个 build 号，不可撤销 |
@@ -220,7 +232,7 @@ iPhone 打开 TestFlight，用同一个 Apple ID 登录即可直接安装（内�
 | `ship.py status [--json]` | 查看最新构建与内部测试组分发状态 | 只读 |
 | `testflight.py attach` | 单独挂 build、加测试员、补 TestFlight 文案 | 写 App Store Connect |
 | `make-icon.py` | 生成 1024×1024 无 Alpha 透明通道的图标与 asset catalog | 写文件 |
-| `selftest.py` | 284 条离线回归断言（不联网、不调真实 API） | 只读 |
+| `selftest.py` | 340 条离线回归断言（不联网、不调真实 API） | 只读 |
 
 `setup` 的常用参数：
 
@@ -236,6 +248,7 @@ iPhone 打开 TestFlight，用同一个 Apple ID 登录即可直接安装（内�
 
 | 文档 | 内容 |
 |---|---|
+| **[docs/USAGE_GUIDE.md](docs/USAGE_GUIDE.md)** | **《ios-ship 保姆级使用说明书（Windows 无 Mac 发 iPhone App 全攻略）》** |
 | [SKILL.md](SKILL.md) | 面向 Claude Code / Cursor / Codex / Antigravity 的 AI Agent 操作规范 |
 | [docs/why.md](docs/why.md) | 与 fastlane 等方案的对比、实测数据、验证范围 |
 | [docs/pitfalls.md](docs/pitfalls.md) | 18 条实际遇到的问题，含原始报错 |
